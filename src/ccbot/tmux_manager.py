@@ -30,6 +30,16 @@ _UUID_RE = re.compile(
     r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
 )
 
+# Interactive shells that must never receive forwarded Telegram input
+SHELL_COMMANDS = frozenset({"bash", "sh", "zsh", "fish", "dash"})
+
+
+def is_shell_command(command: str | None) -> bool:
+    """Return True if a pane's current command is an interactive shell."""
+    if not command:
+        return False
+    return Path(command.strip()).name.lstrip("-") in SHELL_COMMANDS
+
 
 @dataclass
 class TmuxWindow:
@@ -264,6 +274,13 @@ class TmuxManager:
                     if not pane:
                         logger.error(f"No active pane in window {window_id}")
                         return False
+                    if is_shell_command(pane.pane_current_command):
+                        logger.warning(
+                            "Refusing to send keys to window %s: pane is running shell '%s'",
+                            window_id,
+                            pane.pane_current_command,
+                        )
+                        return False
                     pane.send_keys(chars, enter=False, literal=True)
                     return True
                 except Exception as e:
@@ -280,6 +297,13 @@ class TmuxManager:
                         return False
                     pane = window.active_pane
                     if not pane:
+                        return False
+                    if is_shell_command(pane.pane_current_command):
+                        logger.warning(
+                            "Refusing to send Enter to window %s: pane is running shell '%s'",
+                            window_id,
+                            pane.pane_current_command,
+                        )
                         return False
                     pane.send_keys("", enter=True, literal=False)
                     return True
@@ -319,6 +343,14 @@ class TmuxManager:
                 pane = window.active_pane
                 if not pane:
                     logger.error(f"No active pane in window {window_id}")
+                    return False
+
+                if is_shell_command(pane.pane_current_command):
+                    logger.warning(
+                        "Refusing to send keys to window %s: pane is running shell '%s'",
+                        window_id,
+                        pane.pane_current_command,
+                    )
                     return False
 
                 pane.send_keys(text, enter=enter, literal=literal)
@@ -426,15 +458,18 @@ class TmuxManager:
 
                 # Prevent Claude Code from overriding window name
                 window.set_window_option("allow-rename", "off")
+                # Close window automatically when the pane process exits
+                window.set_window_option("remain-on-exit", "off")
 
-                # Start Claude Code if requested
+                # Start Claude Code via exec so the pane process IS Claude
+                # and the window closes on exit instead of dropping to a shell
                 if start_claude:
                     pane = window.active_pane
                     if pane:
                         cmd = config.claude_command
                         if resume_session_id:
                             cmd = f"{cmd} --resume {resume_session_id}"
-                        pane.send_keys(cmd, enter=True)
+                        pane.send_keys(f"exec {cmd}", enter=True)
 
                 logger.info(
                     "Created window '%s' (id=%s) at %s",

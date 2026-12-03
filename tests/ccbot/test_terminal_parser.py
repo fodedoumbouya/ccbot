@@ -159,6 +159,38 @@ class TestExtractInteractiveContent:
         assert result.name == "Settings"
         assert "Enter to confirm" in result.content
 
+    def test_trust_folder_dialog(self):
+        pane = (
+            " Quick safety check: Is this a project you created or one you trust? (Like your\n"
+            " own code, a well-known open source project, or work from your team). If not,\n"
+            " take a moment to review what's in this folder first.\n"
+            " Claude Code'll be able to read, edit, and execute files here.\n"
+            " Security guide\n"
+            " ❯ No, exit\n"
+            "   Yes, I trust this folder\n"
+            " Enter to confirm · Esc to cancel\n"
+        )
+        assert is_interactive_ui(pane) is True
+        result = extract_interactive_content(pane)
+        assert result is not None
+        assert result.name == "TrustFolder"
+        assert "Is this a project you created or one you trust?" in result.content
+        assert "No, exit" in result.content
+        assert "Yes, I trust this folder" in result.content
+        assert "Enter to confirm · Esc to cancel" in result.content
+
+    def test_trust_folder_fallback_without_header(self):
+        pane = (
+            " ❯ No, exit\n"
+            "   Yes, I trust this folder\n"
+            " Enter to confirm · Esc to cancel\n"
+        )
+        assert is_interactive_ui(pane) is True
+        result = extract_interactive_content(pane)
+        assert result is not None
+        assert result.name == "TrustFolder"
+        assert "Yes, I trust this folder" in result.content
+
     @pytest.mark.parametrize(
         "pane",
         [
