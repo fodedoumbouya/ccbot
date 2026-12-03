@@ -117,3 +117,53 @@ class TestConfigOpenAI:
         monkeypatch.setenv("OPENAI_API_KEY", "sk-secret")
         Config()
         assert os.environ.get("OPENAI_API_KEY") is None
+
+
+@pytest.mark.usefixtures("_base_env")
+class TestConfigIdleAndDefaultDir:
+    def test_defaults(self, monkeypatch):
+        monkeypatch.delenv("CCBOT_IDLE_TIMEOUT", raising=False)
+        monkeypatch.delenv("CCBOT_DEFAULT_DIR", raising=False)
+        cfg = Config()
+        assert cfg.idle_timeout == 1800
+        assert cfg.default_dir is None
+
+    def test_idle_timeout_custom(self, monkeypatch):
+        monkeypatch.setenv("CCBOT_IDLE_TIMEOUT", "600")
+        cfg = Config()
+        assert cfg.idle_timeout == 600
+
+    def test_idle_timeout_zero_disables(self, monkeypatch):
+        monkeypatch.setenv("CCBOT_IDLE_TIMEOUT", "0")
+        cfg = Config()
+        assert cfg.idle_timeout == 0
+
+    def test_idle_timeout_invalid_raises(self, monkeypatch):
+        monkeypatch.setenv("CCBOT_IDLE_TIMEOUT", "not-a-number")
+        with pytest.raises(ValueError, match="CCBOT_IDLE_TIMEOUT"):
+            Config()
+
+    def test_idle_timeout_negative_raises(self, monkeypatch):
+        monkeypatch.setenv("CCBOT_IDLE_TIMEOUT", "-10")
+        with pytest.raises(ValueError, match="CCBOT_IDLE_TIMEOUT"):
+            Config()
+
+    def test_default_dir_set(self, monkeypatch):
+        monkeypatch.setenv("CCBOT_DEFAULT_DIR", "/tmp/my-work")
+        cfg = Config()
+        assert cfg.default_dir == "/tmp/my-work"
+
+    def test_default_dir_blank_is_none(self, monkeypatch):
+        monkeypatch.setenv("CCBOT_DEFAULT_DIR", "   ")
+        cfg = Config()
+        assert cfg.default_dir is None
+
+    def test_transcribe_command_default(self, monkeypatch):
+        monkeypatch.delenv("CCBOT_TRANSCRIBE_COMMAND", raising=False)
+        cfg = Config()
+        assert cfg.transcribe_command == ""
+
+    def test_transcribe_command_custom(self, monkeypatch):
+        monkeypatch.setenv("CCBOT_TRANSCRIBE_COMMAND", "whisper-cli --lang en")
+        cfg = Config()
+        assert cfg.transcribe_command == "whisper-cli --lang en"

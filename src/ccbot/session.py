@@ -26,6 +26,7 @@ import fcntl
 import json
 import logging
 import re
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from collections.abc import Callable, Iterator
@@ -49,11 +50,13 @@ class WindowState:
         session_id: Associated Claude session ID (empty if not yet detected)
         cwd: Working directory for direct file path construction
         window_name: Display name of the window
+        suspended: True if the tmux window was stopped while idle (kept for resume)
     """
 
     session_id: str = ""
     cwd: str = ""
     window_name: str = ""
+    suspended: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         d: dict[str, Any] = {
@@ -62,6 +65,8 @@ class WindowState:
         }
         if self.window_name:
             d["window_name"] = self.window_name
+        if self.suspended:
+            d["suspended"] = True
         return d
 
     @classmethod
@@ -70,6 +75,7 @@ class WindowState:
             session_id=data.get("session_id", ""),
             cwd=data.get("cwd", ""),
             window_name=data.get("window_name", ""),
+            suspended=bool(data.get("suspended", False)),
         )
 
 
@@ -111,6 +117,8 @@ class SessionManager:
     # History: originally added in 5afc111, erroneously removed in 26cb81f,
     # restored in PR #23.
     group_chat_ids: dict[str, int] = field(default_factory=dict)
+    # In-memory timestamp (time.time()) of last user message sent per window_id
+    _last_sent_at: dict[str, float] = field(default_factory=dict, repr=False)
 
     def __post_init__(self) -> None:
         self._load_state()
@@ -220,6 +228,7 @@ class SessionManager:
 
         # --- Migrate window_states ---
         new_window_states: dict[str, WindowState] = {}
+        preserved_suspended: set[str] = set()
         for key, ws in self.window_states.items():
             if self._is_window_id(key):
                 if key in live_ids:
@@ -240,6 +249,10 @@ class SessionManager:
                         self.window_display_names[new_id] = display
                         self.window_display_names.pop(key, None)
                         changed = True
+                    elif ws.suspended:
+                        # Keep suspended window state so the topic can auto-resume
+                        new_window_states[key] = ws
+                        preserved_suspended.add(key)
                     else:
                         logger.info(
                             "Dropping stale window_state: %s (name=%s)", key, display
@@ -281,6 +294,8 @@ class SessionManager:
                             new_bindings[tid] = new_id
                             self.window_display_names[new_id] = display
                             changed = True
+                        elif val in preserved_suspended:
+                            new_bindings[tid] = val
                         else:
                             logger.info(
                                 "Dropping stale thread binding: user=%d, thread=%d, wid=%s",
@@ -325,6 +340,8 @@ class SessionManager:
                         if new_id:
                             new_offsets[new_id] = offset
                             changed = True
+                        elif key in preserved_suspended:
+                            new_offsets[key] = offset
                         else:
                             changed = True
                 else:
@@ -453,6 +470,21 @@ class SessionManager:
 
         if await asyncio.to_thread(self._mutate_session_map_locked, mutate):
             logger.info("session_map override: %s -> session_id=%s", key, session_id)
+
+    async def remove_session_map_entry(self, window_id: str) -> None:
+        """Remove a window's entry from session_map.json under the hook lock."""
+        if not config.session_map_file.exists():
+            return
+        key = f"{config.tmux_session_name}:{window_id}"
+
+        def mutate(session_map: dict[str, dict]) -> bool:
+            if key not in session_map:
+                return False
+            del session_map[key]
+            return True
+
+        if await asyncio.to_thread(self._mutate_session_map_locked, mutate):
+            logger.info("Removed session_map entry: %s", key)
 
     async def _migrate_old_format_session_map_keys(
         self, live_by_name: dict[str, str]
@@ -662,8 +694,13 @@ class SessionManager:
                     self.window_display_names[window_id] = new_wname
                     changed = True
 
-        # Clean up window_states entries not in current session_map.
-        stale_wids = [w for w in self.window_states if w and w not in valid_wids]
+        # Clean up window_states entries not in current session_map,
+        # preserving suspended windows so their topics can auto-resume.
+        stale_wids = [
+            w
+            for w, ws in self.window_states.items()
+            if w and w not in valid_wids and not ws.suspended
+        ]
         for wid in stale_wids:
             logger.info("Removing stale window_state: %s", wid)
             del self.window_states[wid]
@@ -679,6 +716,49 @@ class SessionManager:
         if window_id not in self.window_states:
             self.window_states[window_id] = WindowState()
         return self.window_states[window_id]
+
+    def suspend_window(self, window_id: str) -> None:
+        """Mark a window as suspended (tmux window stopped, binding kept for resume)."""
+        state = self.window_states.get(window_id)
+        if state is None:
+            return
+        state.suspended = True
+        self._last_sent_at.pop(window_id, None)
+        self._save_state()
+
+    def remove_window_state(self, window_id: str) -> None:
+        """Remove persisted window state, display name, and activity tracking.
+
+        No-op if another thread binding still references this window_id.
+        """
+        if any(wid == window_id for _, _, wid in self.iter_thread_bindings()):
+            return
+        removed = False
+        if window_id in self.window_states:
+            del self.window_states[window_id]
+            removed = True
+        if window_id in self.window_display_names:
+            del self.window_display_names[window_id]
+            removed = True
+        self._last_sent_at.pop(window_id, None)
+        if removed:
+            self._save_state()
+
+    def get_suspended_session_ids(self) -> set[str]:
+        """Return session IDs of all currently suspended windows."""
+        return {
+            ws.session_id
+            for ws in self.window_states.values()
+            if ws.suspended and ws.session_id
+        }
+
+    def record_window_activity(
+        self, window_id: str, timestamp: float | None = None
+    ) -> None:
+        """Record the timestamp of the last user message sent to a window."""
+        self._last_sent_at[window_id] = (
+            timestamp if timestamp is not None else time.time()
+        )
 
     def clear_window_session(self, window_id: str) -> None:
         """Clear session association for a window (e.g., after /clear command)."""
@@ -703,21 +783,46 @@ class SessionManager:
         encoded_cwd = self._encode_cwd(cwd)
         return config.claude_projects_path / encoded_cwd / f"{session_id}.jsonl"
 
+    def find_session_file(self, session_id: str, cwd: str) -> Path | None:
+        """Locate the session JSONL file from session_id and cwd (with glob fallback)."""
+        if not session_id:
+            return None
+        file_path = self._build_session_file_path(session_id, cwd)
+        if file_path and file_path.exists():
+            return file_path
+        pattern = f"*/{session_id}.jsonl"
+        matches = list(config.claude_projects_path.glob(pattern))
+        if matches:
+            logger.debug("Found session via glob: %s", matches[0])
+            return matches[0]
+        return None
+
+    def get_session_file_mtime(self, window_id: str) -> float:
+        """Return the mtime of a window's session transcript JSONL, or 0.0."""
+        state = self.window_states.get(window_id)
+        if not state or not state.session_id or not state.cwd:
+            return 0.0
+        file_path = self.find_session_file(state.session_id, state.cwd)
+        if not file_path:
+            return 0.0
+        try:
+            return file_path.stat().st_mtime
+        except OSError:
+            return 0.0
+
+    def get_window_last_activity(self, window_id: str) -> float:
+        """Return newest of session JSONL mtime and last outbound user message time."""
+        jsonl_mtime = self.get_session_file_mtime(window_id)
+        last_sent = self._last_sent_at.get(window_id, 0.0)
+        return max(jsonl_mtime, last_sent)
+
     async def _get_session_direct(
         self, session_id: str, cwd: str
     ) -> ClaudeSession | None:
         """Get a ClaudeSession directly from session_id and cwd (no scanning)."""
-        file_path = self._build_session_file_path(session_id, cwd)
-
-        # Fallback: glob search if direct path doesn't exist
-        if not file_path or not file_path.exists():
-            pattern = f"*/{session_id}.jsonl"
-            matches = list(config.claude_projects_path.glob(pattern))
-            if matches:
-                file_path = matches[0]
-                logger.debug("Found session via glob: %s", file_path)
-            else:
-                return None
+        file_path = self.find_session_file(session_id, cwd)
+        if not file_path:
+            return None
 
         # Single pass: read file once, extract summary + count messages
         summary = ""
@@ -923,7 +1028,7 @@ class SessionManager:
             # Reading the JSONL here (resolve_session_for_window) would be
             # O(bindings × file size) on every incoming message.
             state = self.window_states.get(window_id)
-            if state and state.session_id == session_id:
+            if state and state.session_id == session_id and not state.suspended:
                 result.append((user_id, window_id, thread_id))
         return result
 
@@ -943,6 +1048,7 @@ class SessionManager:
             return False, "Window not found (may have been closed)"
         success = await tmux_manager.send_keys(window.window_id, text)
         if success:
+            self.record_window_activity(window_id)
             return True, f"Sent to {display}"
         return False, "Failed to send keys"
 

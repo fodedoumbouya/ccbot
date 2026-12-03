@@ -26,6 +26,7 @@ Handler modules (in handlers/):
   - history: Message history pagination
   - directory_browser: Directory browser UI
   - interactive_ui: Interactive UI handling
+  - idle_stop: Idle session reaper (auto-suspend inactive windows)
   - status_polling: Terminal status polling
   - response_builder: Response message building
 
@@ -44,6 +45,7 @@ from telegram import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     InputMediaDocument,
+    Message,
     Update,
 )
 from telegram.constants import ChatAction
@@ -103,6 +105,7 @@ from .handlers.directory_browser import (
 )
 from .handlers.cleanup import clear_topic_state
 from .handlers.history import send_history
+from .handlers.idle_stop import idle_stop_loop
 from .handlers.interactive_ui import (
     INTERACTIVE_TOOL_NAMES,
     clear_interactive_mode,
@@ -145,6 +148,12 @@ session_monitor: SessionMonitor | None = None
 
 # Status polling task
 _status_poll_task: asyncio.Task | None = None
+
+# Idle session reaper task
+_idle_stop_task: asyncio.Task | None = None
+
+# Per-topic locks to serialize concurrent auto-resume attempts: (user_id, thread_id) -> Lock
+_resume_locks: dict[tuple[int, int], asyncio.Lock] = {}
 
 # Claude Code commands shown in bot menu (forwarded via tmux)
 CC_COMMANDS: dict[str, str] = {
@@ -266,7 +275,10 @@ async def unbind_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         return
 
     display = session_manager.get_display_name(wid)
+    ws = session_manager.window_states.get(wid)
     session_manager.unbind_thread(user.id, thread_id)
+    if ws and ws.suspended:
+        session_manager.remove_window_state(wid)
     await clear_topic_state(user.id, thread_id, context.bot, context.user_data)
 
     await safe_reply(
@@ -434,6 +446,8 @@ async def topic_closed_handler(
                 thread_id,
             )
         session_manager.unbind_thread(user.id, thread_id)
+        session_manager.remove_window_state(wid)
+        await session_manager.remove_session_map_entry(wid)
         # Clean up all memory state for this topic
         await clear_topic_state(user.id, thread_id, context.bot, context.user_data)
     else:
@@ -510,11 +524,12 @@ async def forward_command_handler(
         await safe_reply(update.message, "❌ No session bound to this topic.")
         return
 
-    w = await tmux_manager.find_window_by_id(wid)
-    if not w:
-        display = session_manager.get_display_name(wid)
-        await safe_reply(update.message, f"❌ Window '{display}' no longer exists.")
+    resumed_wid = await _ensure_window_or_resume(
+        update.message, user.id, thread_id, wid
+    )
+    if not resumed_wid:
         return
+    wid = resumed_wid
 
     display = session_manager.get_display_name(wid)
     logger.info(
@@ -595,16 +610,12 @@ async def photo_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         )
         return
 
-    w = await tmux_manager.find_window_by_id(wid)
-    if not w:
-        display = session_manager.get_display_name(wid)
-        session_manager.unbind_thread(user.id, thread_id)
-        await safe_reply(
-            update.message,
-            f"❌ Window '{display}' no longer exists. Binding removed.\n"
-            "Send a message to start a new session.",
-        )
+    resumed_wid = await _ensure_window_or_resume(
+        update.message, user.id, thread_id, wid
+    )
+    if not resumed_wid:
         return
+    wid = resumed_wid
 
     # Download the highest-resolution photo
     photo = update.message.photo[-1]
@@ -648,11 +659,11 @@ async def voice_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     if not update.message or not update.message.voice:
         return
 
-    if not config.openai_api_key:
+    if not config.openai_api_key and not config.transcribe_command:
         await safe_reply(
             update.message,
-            "⚠ Voice transcription requires an OpenAI API key.\n"
-            "Set `OPENAI_API_KEY` in your `.env` file and restart the bot.",
+            "⚠ Voice transcription requires `CCBOT_TRANSCRIBE_COMMAND` or an OpenAI API key.\n"
+            "Set `CCBOT_TRANSCRIBE_COMMAND` or `OPENAI_API_KEY` in your `.env` file and restart the bot.",
         )
         return
 
@@ -676,16 +687,12 @@ async def voice_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         )
         return
 
-    w = await tmux_manager.find_window_by_id(wid)
-    if not w:
-        display = session_manager.get_display_name(wid)
-        session_manager.unbind_thread(user.id, thread_id)
-        await safe_reply(
-            update.message,
-            f"❌ Window '{display}' no longer exists. Binding removed.\n"
-            "Send a message to start a new session.",
-        )
+    resumed_wid = await _ensure_window_or_resume(
+        update.message, user.id, thread_id, wid
+    )
+    if not resumed_wid:
         return
+    wid = resumed_wid
 
     # Download voice as in-memory bytes
     voice_file = await update.message.voice.get_file()
@@ -920,6 +927,40 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             await safe_reply(update.message, msg_text, reply_markup=keyboard)
             return
 
+        if config.default_dir:
+            # Skip directory browser — create window directly in CCBOT_DEFAULT_DIR
+            logger.info(
+                "Unbound topic: creating window in default_dir=%s (user=%d, thread=%d)",
+                config.default_dir,
+                user.id,
+                thread_id,
+            )
+            (
+                success,
+                message,
+                _created_wname,
+                created_wid,
+            ) = await _create_and_bind_session(
+                user.id,
+                config.default_dir,
+                thread_id,
+            )
+            if not success:
+                await safe_reply(update.message, f"❌ {message}")
+                return
+            await safe_reply(
+                update.message,
+                f"✅ {message}\n\nCreated. Send messages here.",
+            )
+            send_ok, send_msg = await session_manager.send_to_window(created_wid, text)
+            if not send_ok:
+                logger.warning("Failed to forward pending text: %s", send_msg)
+                await safe_reply(
+                    update.message,
+                    f"❌ Failed to send pending message: {send_msg}",
+                )
+            return
+
         # No unbound windows — show directory browser to create a new session
         logger.info(
             "Unbound topic: showing directory browser (user=%d, thread=%d)",
@@ -938,23 +979,13 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         await safe_reply(update.message, msg_text, reply_markup=keyboard)
         return
 
-    # Bound topic — forward to bound window
-    w = await tmux_manager.find_window_by_id(wid)
-    if not w:
-        display = session_manager.get_display_name(wid)
-        logger.info(
-            "Stale binding: window %s gone, unbinding (user=%d, thread=%d)",
-            display,
-            user.id,
-            thread_id,
-        )
-        session_manager.unbind_thread(user.id, thread_id)
-        await safe_reply(
-            update.message,
-            f"❌ Window '{display}' no longer exists. Binding removed.\n"
-            "Send a message to start a new session.",
-        )
+    # Bound topic — forward to bound window (auto-resuming if suspended/gone)
+    resumed_wid = await _ensure_window_or_resume(
+        update.message, user.id, thread_id, wid
+    )
+    if not resumed_wid:
         return
+    wid = resumed_wid
 
     # Cosmetic / outbound-Telegram steps below must NEVER abort the handler
     # before the message is injected into tmux. On flaky networks the "typing…"
@@ -980,7 +1011,7 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     # capture_pane is a local tmux call, but handle_interactive_ui hits the network —
     # isolate the whole block so a failure can't prevent the injection below.
     try:
-        pane_text = await tmux_manager.capture_pane(w.window_id)
+        pane_text = await tmux_manager.capture_pane(wid)
         if pane_text and is_interactive_ui(pane_text):
             # UI detected — show it to user, then send text (acts as Enter)
             logger.info(
@@ -1014,7 +1045,194 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         await handle_interactive_ui(context.bot, user.id, wid, thread_id)
 
 
-# --- Window creation helper ---
+# --- Window creation and auto-resume helpers ---
+
+
+async def _create_and_bind_session(
+    user_id: int,
+    work_dir: str,
+    thread_id: int | None,
+    resume_session_id: str | None = None,
+    window_name: str | None = None,
+) -> tuple[bool, str, str, str]:
+    """Create a tmux window, wait for the SessionStart hook, and bind it to a topic.
+
+    Shared by the directory browser / session picker (_create_and_bind_window),
+    auto-resume of suspended or dead sessions, and CCBOT_DEFAULT_DIR creation.
+
+    Returns:
+        Tuple of (success, message, created_window_name, created_window_id).
+    """
+    success, message, created_wname, created_wid = await tmux_manager.create_window(
+        work_dir,
+        window_name=window_name,
+        resume_session_id=resume_session_id,
+    )
+    if not success:
+        return False, message, "", ""
+
+    logger.info(
+        "Window created: %s (id=%s) at %s (user=%d, thread=%s, resume=%s)",
+        created_wname,
+        created_wid,
+        work_dir,
+        user_id,
+        thread_id,
+        resume_session_id,
+    )
+    # Wait for Claude Code's SessionStart hook to register in session_map.
+    # Resume sessions take longer to start (loading session state), so use
+    # a longer timeout to avoid silently dropping messages.
+    hook_timeout = 15.0 if resume_session_id else 5.0
+    hook_ok = await session_manager.wait_for_session_map_entry(
+        created_wid, timeout=hook_timeout
+    )
+
+    # --resume: messages keep writing to the resumed session's JSONL, and
+    # current Claude Code reports the original session_id in the
+    # SessionStart hook (source="resume"), so normally nothing to fix up.
+    # If the hook timed out or reported a different id (older CC versions),
+    # force both window_state AND session_map to the resumed id —
+    # session_map drives the monitor's watch list, and load_session_map()
+    # would revert a window_state-only override on the next poll cycle.
+    if resume_session_id:
+        ws = session_manager.get_window_state(created_wid)
+        if not hook_ok:
+            logger.warning(
+                "Hook timed out for resume window %s, "
+                "manually setting session_id=%s cwd=%s",
+                created_wid,
+                resume_session_id,
+                work_dir,
+            )
+            ws.session_id = resume_session_id
+            ws.cwd = str(work_dir)
+            ws.window_name = created_wname
+            ws.suspended = False
+            session_manager._save_state()
+        elif ws.session_id != resume_session_id or ws.suspended:
+            logger.info(
+                "Resume override: window %s session_id %s -> %s",
+                created_wid,
+                ws.session_id,
+                resume_session_id,
+            )
+            ws.session_id = resume_session_id
+            ws.suspended = False
+            session_manager._save_state()
+        await session_manager.override_session_map_entry(
+            created_wid,
+            resume_session_id,
+            cwd=str(work_dir),
+            window_name=created_wname,
+        )
+    else:
+        ws = session_manager.window_states.get(created_wid)
+        if ws and ws.suspended:
+            ws.suspended = False
+            session_manager._save_state()
+
+    if thread_id is not None:
+        session_manager.bind_thread(
+            user_id, thread_id, created_wid, window_name=created_wname
+        )
+
+    return True, message, created_wname, created_wid
+
+
+async def _resume_or_unbind(
+    message: Message,
+    user_id: int,
+    thread_id: int | None,
+    wid: str,
+) -> str | None:
+    """Attempt to resume a missing bound window; fall back to unbinding on failure."""
+    ws = session_manager.window_states.get(wid)
+    if ws and ws.session_id and ws.cwd and thread_id is not None:
+        logger.info(
+            "Bound window %s missing; auto-resuming session %s in %s "
+            "(user=%d, thread=%d, suspended=%s)",
+            wid,
+            ws.session_id,
+            ws.cwd,
+            user_id,
+            thread_id,
+            ws.suspended,
+        )
+        try:
+            await safe_reply(message, "▶️ Resuming session…")
+        except Exception as e:  # noqa: BLE001
+            logger.warning("Failed to send resuming notice, continuing: %s", e)
+
+        resume_name = ws.window_name or None
+        success, err_msg, _created_wname, created_wid = await _create_and_bind_session(
+            user_id,
+            ws.cwd,
+            thread_id,
+            resume_session_id=ws.session_id,
+            window_name=resume_name,
+        )
+        if success and created_wid:
+            if created_wid != wid:
+                session_manager.remove_window_state(wid)
+                await session_manager.remove_session_map_entry(wid)
+            return created_wid
+
+        logger.warning(
+            "Failed to auto-resume session %s for window %s: %s",
+            ws.session_id,
+            wid,
+            err_msg,
+        )
+
+    # Fallback: unbind and inform user
+    display = session_manager.get_display_name(wid)
+    logger.info(
+        "Stale binding: window %s gone, unbinding (user=%d, thread=%s)",
+        display,
+        user_id,
+        thread_id,
+    )
+    if thread_id is not None:
+        session_manager.unbind_thread(user_id, thread_id)
+    session_manager.remove_window_state(wid)
+    await safe_reply(
+        message,
+        f"❌ Window '{display}' no longer exists. Binding removed.\n"
+        "Send a message to start a new session.",
+    )
+    return None
+
+
+async def _ensure_window_or_resume(
+    message: Message,
+    user_id: int,
+    thread_id: int | None,
+    wid: str,
+) -> str | None:
+    """Ensure the bound tmux window is live, auto-resuming if it was stopped.
+
+    Returns the active window_id (original or newly created after resume),
+    or None if the window could not be resumed and was unbound.
+    """
+    w = await tmux_manager.find_window_by_id(wid)
+    if w:
+        return wid
+
+    if thread_id is not None:
+        lock = _resume_locks.setdefault((user_id, thread_id), asyncio.Lock())
+        async with lock:
+            current_wid = session_manager.get_window_for_thread(user_id, thread_id)
+            if current_wid is None:
+                return None
+            if isinstance(current_wid, str) and current_wid != wid:
+                wid = current_wid
+            w = await tmux_manager.find_window_by_id(wid)
+            if w:
+                return wid
+            return await _resume_or_unbind(message, user_id, thread_id, wid)
+
+    return await _resume_or_unbind(message, user_id, thread_id, wid)
 
 
 async def _create_and_bind_window(
@@ -1034,70 +1252,14 @@ async def _create_and_bind_window(
     assert isinstance(query, CallbackQuery)
     assert isinstance(user, User)
 
-    success, message, created_wname, created_wid = await tmux_manager.create_window(
-        selected_path, resume_session_id=resume_session_id
+    success, message, created_wname, created_wid = await _create_and_bind_session(
+        user.id,
+        selected_path,
+        pending_thread_id,
+        resume_session_id=resume_session_id,
     )
     if success:
-        logger.info(
-            "Window created: %s (id=%s) at %s (user=%d, thread=%s, resume=%s)",
-            created_wname,
-            created_wid,
-            selected_path,
-            user.id,
-            pending_thread_id,
-            resume_session_id,
-        )
-        # Wait for Claude Code's SessionStart hook to register in session_map.
-        # Resume sessions take longer to start (loading session state), so use
-        # a longer timeout to avoid silently dropping messages.
-        hook_timeout = 15.0 if resume_session_id else 5.0
-        hook_ok = await session_manager.wait_for_session_map_entry(
-            created_wid, timeout=hook_timeout
-        )
-
-        # --resume: messages keep writing to the resumed session's JSONL, and
-        # current Claude Code reports the original session_id in the
-        # SessionStart hook (source="resume"), so normally nothing to fix up.
-        # If the hook timed out or reported a different id (older CC versions),
-        # force both window_state AND session_map to the resumed id —
-        # session_map drives the monitor's watch list, and load_session_map()
-        # would revert a window_state-only override on the next poll cycle.
-        if resume_session_id:
-            ws = session_manager.get_window_state(created_wid)
-            if not hook_ok:
-                logger.warning(
-                    "Hook timed out for resume window %s, "
-                    "manually setting session_id=%s cwd=%s",
-                    created_wid,
-                    resume_session_id,
-                    selected_path,
-                )
-                ws.session_id = resume_session_id
-                ws.cwd = str(selected_path)
-                ws.window_name = created_wname
-                session_manager._save_state()
-            elif ws.session_id != resume_session_id:
-                logger.info(
-                    "Resume override: window %s session_id %s -> %s",
-                    created_wid,
-                    ws.session_id,
-                    resume_session_id,
-                )
-                ws.session_id = resume_session_id
-                session_manager._save_state()
-            await session_manager.override_session_map_entry(
-                created_wid,
-                resume_session_id,
-                cwd=str(selected_path),
-                window_name=created_wname,
-            )
-
         if pending_thread_id is not None:
-            # Thread bind flow: bind thread to newly created window
-            session_manager.bind_thread(
-                user.id, pending_thread_id, created_wid, window_name=created_wname
-            )
-
             status = "Resumed" if resume_session_id else "Created"
             await safe_edit(
                 query,
@@ -1829,7 +1991,7 @@ async def handle_new_message(msg: NewMessage, bot: Bot) -> None:
 
 
 async def post_init(application: Application) -> None:
-    global session_monitor, _status_poll_task
+    global session_monitor, _status_poll_task, _idle_stop_task
 
     await application.bot.delete_my_commands()
 
@@ -1876,9 +2038,26 @@ async def post_init(application: Application) -> None:
     _status_poll_task = asyncio.create_task(status_poll_loop(application.bot))
     logger.info("Status polling task started")
 
+    # Start idle session reaper task
+    if config.idle_timeout > 0:
+        _idle_stop_task = asyncio.create_task(idle_stop_loop())
+        logger.info("Idle stop task started (timeout=%ds)", config.idle_timeout)
+    else:
+        logger.info("Idle stop disabled (CCBOT_IDLE_TIMEOUT=0)")
+
 
 async def post_shutdown(application: Application) -> None:
-    global _status_poll_task
+    global _status_poll_task, _idle_stop_task
+
+    # Stop idle session reaper
+    if _idle_stop_task:
+        _idle_stop_task.cancel()
+        try:
+            await _idle_stop_task
+        except asyncio.CancelledError:
+            pass
+        _idle_stop_task = None
+        logger.info("Idle stop task stopped")
 
     # Stop status polling
     if _status_poll_task:
