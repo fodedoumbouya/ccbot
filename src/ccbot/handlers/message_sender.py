@@ -11,6 +11,7 @@ Functions:
   - safe_reply: Reply with formatting, fallback to plain text
   - safe_edit: Edit message with formatting, fallback to plain text
   - safe_send: Send message with formatting, fallback to plain text
+  - ack_message: Best-effort emoji reaction on accepted user messages
 
 Rate limiting is handled globally by AIORateLimiter on the Application.
 RetryAfter exceptions are re-raised so callers (queue worker) can handle them.
@@ -20,9 +21,16 @@ import io
 import logging
 from typing import Any
 
-from telegram import Bot, InputMediaPhoto, LinkPreviewOptions, Message
+from telegram import (
+    Bot,
+    InputMediaPhoto,
+    LinkPreviewOptions,
+    Message,
+    ReactionTypeEmoji,
+)
 from telegram.error import RetryAfter
 
+from ..config import config
 from ..markdown_v2 import convert_markdown
 from ..transcript_parser import TranscriptParser
 
@@ -196,3 +204,14 @@ async def safe_send(
             raise
         except Exception as e:
             logger.error(f"Failed to send message to {chat_id}: {e}")
+
+
+async def ack_message(message: Message) -> None:
+    """React to an incoming user message with the configured emoji (best-effort)."""
+    emoji = config.ack_reaction
+    if not emoji:
+        return
+    try:
+        await message.set_reaction(ReactionTypeEmoji(emoji))
+    except Exception as e:  # noqa: BLE001
+        logger.debug("Failed to set ack reaction %r: %s", emoji, e)

@@ -167,3 +167,23 @@ class TestConfigIdleAndDefaultDir:
         monkeypatch.setenv("CCBOT_TRANSCRIBE_COMMAND", "whisper-cli --lang en")
         cfg = Config()
         assert cfg.transcribe_command == "whisper-cli --lang en"
+
+    def test_ack_reaction_default(self, monkeypatch):
+        monkeypatch.delenv("CCBOT_ACK_REACTION", raising=False)
+        cfg = Config()
+        assert cfg.ack_reaction == "👀"
+
+    def test_ack_reaction_custom(self, monkeypatch):
+        monkeypatch.setenv("CCBOT_ACK_REACTION", "👍")
+        cfg = Config()
+        assert cfg.ack_reaction == "👍"
+
+    def test_ack_reaction_empty_disables(self, monkeypatch):
+        monkeypatch.setenv("CCBOT_ACK_REACTION", "")
+        cfg = Config()
+        assert cfg.ack_reaction == ""
+
+    def test_ack_reaction_whitespace_disables(self, monkeypatch):
+        monkeypatch.setenv("CCBOT_ACK_REACTION", "   ")
+        cfg = Config()
+        assert cfg.ack_reaction == ""
