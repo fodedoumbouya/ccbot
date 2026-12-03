@@ -98,6 +98,7 @@ ALLOWED_USERS=your_telegram_user_id
 | `CCBOT_SHOW_STATUS` | `true` | Show Claude Code status-line messages in Telegram (`false` disables) |
 | `CCBOT_SHOW_THINKING` | `true` | Show Claude Code thinking blocks in Telegram (`false` disables) |
 | `CCBOT_FINAL_ONLY` | `false` | Only send Claude's final text answer per turn (`true` suppresses intermediate narration) |
+| `CCBOT_QUIET_NOTICES` | `false` | Hide session bookkeeping notices (window created/resumed, resuming, startup hold) |
 | `CCBOT_IDLE_TIMEOUT` | `1800` | Seconds of inactivity before stopping an idle tmux window (`0` disables); auto-resumed on next message |
 | `CCBOT_DEFAULT_DIR` | _(none)_ | Default working directory for new unbound topics (skips directory browser when no unbound windows exist) |
 | `CCBOT_ACK_REACTION` | `👀` | Emoji reaction added to accepted user messages and cleared when Claude answers (empty string disables) |

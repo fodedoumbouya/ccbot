@@ -635,6 +635,7 @@ class TestAutoResume:
             ) as mock_send,
         ):
             mock_cfg.openai_api_key = "sk-test"
+            mock_cfg.quiet_notices = False
             mock_tmux.find_window_by_id = AsyncMock(return_value=None)
             mock_tmux.create_window = AsyncMock(
                 return_value=(True, "Created", "proj", "@16")
@@ -754,6 +755,7 @@ class TestDefaultWorkDir:
             ) as mock_send,
         ):
             mock_cfg.default_dir = "/workspace/default"
+            mock_cfg.quiet_notices = False
             mock_tmux.list_windows = AsyncMock(return_value=[])
             mock_tmux.create_window = AsyncMock(
                 return_value=(
