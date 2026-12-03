@@ -38,6 +38,7 @@ import io
 import logging
 import time
 from pathlib import Path
+from typing import Literal
 
 from telegram import (
     Bot,
@@ -49,6 +50,7 @@ from telegram import (
     Update,
 )
 from telegram.constants import ChatAction
+from telegram.error import TelegramError
 from telegram.ext import (
     AIORateLimiter,
     Application,
@@ -61,10 +63,13 @@ from telegram.ext import (
 
 from .config import config
 from .handlers.callback_data import (
+    CB_ASK_APPROVE,
+    CB_ASK_DENY,
     CB_ASK_DOWN,
     CB_ASK_ENTER,
     CB_ASK_ESC,
     CB_ASK_LEFT,
+    CB_ASK_MORE,
     CB_ASK_REFRESH,
     CB_ASK_RIGHT,
     CB_ASK_SPACE,
@@ -77,15 +82,16 @@ from .handlers.callback_data import (
     CB_DIR_UP,
     CB_HISTORY_NEXT,
     CB_HISTORY_PREV,
+    CB_KEYS_PREFIX,
+    CB_SCREENSHOT_REFRESH,
     CB_SESSION_CANCEL,
     CB_SESSION_NEW,
     CB_SESSION_SELECT,
-    CB_KEYS_PREFIX,
-    CB_SCREENSHOT_REFRESH,
     CB_WIN_BIND,
     CB_WIN_CANCEL,
     CB_WIN_NEW,
 )
+from .handlers.cleanup import clear_topic_state
 from .handlers.directory_browser import (
     BROWSE_DIRS_KEY,
     BROWSE_PAGE_KEY,
@@ -103,17 +109,20 @@ from .handlers.directory_browser import (
     clear_session_picker_state,
     clear_window_picker_state,
 )
-from .handlers.cleanup import clear_topic_state
 from .handlers.history import send_history
 from .handlers.idle_stop import idle_stop_loop
 from .handlers.interactive_ui import (
     INTERACTIVE_TOOL_NAMES,
     clear_interactive_mode,
     clear_interactive_msg,
+    clear_pending_messages,
+    deliver_pending_messages,
     get_interactive_msg_id,
-    get_interactive_window,
     handle_interactive_ui,
+    has_pending_messages,
+    hold_pending_message,
     set_interactive_mode,
+    toggle_interactive_expanded,
 )
 from .handlers.message_queue import (
     clear_status_msg_info,
@@ -129,13 +138,18 @@ from .handlers.message_sender import (
     safe_send,
     send_with_fallback,
 )
-from .markdown_v2 import convert_markdown
 from .handlers.response_builder import build_response_parts
 from .handlers.status_polling import status_poll_loop
+from .markdown_v2 import convert_markdown
 from .screenshot import text_to_image
 from .session import session_manager
 from .session_monitor import NewMessage, SessionMonitor
-from .terminal_parser import extract_bash_output, is_interactive_ui
+from .terminal_parser import (
+    extract_bash_output,
+    is_claude_ready,
+    is_interactive_ui,
+    plan_choice,
+)
 from .tmux_manager import tmux_manager
 from .transcribe import close_client as close_transcribe_client
 from .transcribe import transcribe_voice
@@ -154,6 +168,14 @@ _idle_stop_task: asyncio.Task | None = None
 
 # Per-topic locks to serialize concurrent auto-resume attempts: (user_id, thread_id) -> Lock
 _resume_locks: dict[tuple[int, int], asyncio.Lock] = {}
+
+# Startup readiness polling before delivering the first message after window creation
+_READY_POLL_INTERVAL = 0.5
+_READY_POLL_TIMEOUT = 15.0
+_HOLD_NOTICE = "⏸ Answer the prompt above first; your message will be sent after."
+_STARTUP_HOLD_NOTICE = (
+    "⏸ Claude is still starting; your message will be sent once it's ready."
+)
 
 # Claude Code commands shown in bot menu (forwarded via tmux)
 CC_COMMANDS: dict[str, str] = {
@@ -451,6 +473,7 @@ async def topic_closed_handler(
         # Clean up all memory state for this topic
         await clear_topic_state(user.id, thread_id, context.bot, context.user_data)
     else:
+        clear_pending_messages(user.id, thread_id)
         logger.debug(
             "Topic closed: no binding (user=%d, thread=%d)", user.id, thread_id
         )
@@ -524,7 +547,7 @@ async def forward_command_handler(
         await safe_reply(update.message, "❌ No session bound to this topic.")
         return
 
-    resumed_wid = await _ensure_window_or_resume(
+    resumed_wid, was_resumed = await _ensure_window_or_resume(
         update.message, user.id, thread_id, wid
     )
     if not resumed_wid:
@@ -539,7 +562,17 @@ async def forward_command_handler(
         await update.message.chat.send_action(ChatAction.TYPING)
     except Exception as e:
         logger.warning("send_action(TYPING) failed, continuing to injection: %s", e)
-    success, message = await session_manager.send_to_window(wid, cc_slash)
+    success, was_held, message = await _deliver_or_hold(
+        context.bot,
+        user.id,
+        thread_id,
+        wid,
+        cc_slash,
+        wait_for_ready=was_resumed,
+        reply_message=update.message,
+    )
+    if was_held:
+        return
     if success:
         await safe_reply(update.message, f"⚡ [{display}] Sent: {cc_slash}")
         # If /clear command was sent, clear the session association
@@ -610,7 +643,7 @@ async def photo_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         )
         return
 
-    resumed_wid = await _ensure_window_or_resume(
+    resumed_wid, was_resumed = await _ensure_window_or_resume(
         update.message, user.id, thread_id, wid
     )
     if not resumed_wid:
@@ -639,7 +672,17 @@ async def photo_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         logger.warning("send_action(TYPING) failed, continuing to injection: %s", e)
     clear_status_msg_info(user.id, thread_id)
 
-    success, message = await session_manager.send_to_window(wid, text_to_send)
+    success, was_held, message = await _deliver_or_hold(
+        context.bot,
+        user.id,
+        thread_id,
+        wid,
+        text_to_send,
+        wait_for_ready=was_resumed,
+        reply_message=update.message,
+    )
+    if was_held:
+        return
     if not success:
         await safe_reply(update.message, f"❌ {message}")
         return
@@ -687,7 +730,7 @@ async def voice_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         )
         return
 
-    resumed_wid = await _ensure_window_or_resume(
+    resumed_wid, was_resumed = await _ensure_window_or_resume(
         update.message, user.id, thread_id, wid
     )
     if not resumed_wid:
@@ -715,7 +758,17 @@ async def voice_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         logger.warning("send_action(TYPING) failed, continuing to injection: %s", e)
     clear_status_msg_info(user.id, thread_id)
 
-    success, message = await session_manager.send_to_window(wid, text)
+    success, was_held, message = await _deliver_or_hold(
+        context.bot,
+        user.id,
+        thread_id,
+        wid,
+        text,
+        wait_for_ready=was_resumed,
+        reply_message=update.message,
+    )
+    if was_held:
+        return
     if not success:
         await safe_reply(update.message, f"❌ {message}")
         return
@@ -952,8 +1005,16 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
                 update.message,
                 f"✅ {message}\n\nCreated. Send messages here.",
             )
-            send_ok, send_msg = await session_manager.send_to_window(created_wid, text)
-            if not send_ok:
+            send_ok, was_held, send_msg = await _deliver_or_hold(
+                context.bot,
+                user.id,
+                thread_id,
+                created_wid,
+                text,
+                wait_for_ready=True,
+                reply_message=update.message,
+            )
+            if not was_held and not send_ok:
                 logger.warning("Failed to forward pending text: %s", send_msg)
                 await safe_reply(
                     update.message,
@@ -980,7 +1041,7 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         return
 
     # Bound topic — forward to bound window (auto-resuming if suspended/gone)
-    resumed_wid = await _ensure_window_or_resume(
+    resumed_wid, was_resumed = await _ensure_window_or_resume(
         update.message, user.id, thread_id, wid
     )
     if not resumed_wid:
@@ -1006,26 +1067,17 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     # Cancel any running bash capture — new message pushes pane content down
     _cancel_bash_capture(user.id, thread_id)
 
-    # Check for pending interactive UI before sending text.
-    # This catches UIs (permission prompts, etc.) that status polling might have missed.
-    # capture_pane is a local tmux call, but handle_interactive_ui hits the network —
-    # isolate the whole block so a failure can't prevent the injection below.
-    try:
-        pane_text = await tmux_manager.capture_pane(wid)
-        if pane_text and is_interactive_ui(pane_text):
-            # UI detected — show it to user, then send text (acts as Enter)
-            logger.info(
-                "Detected pending interactive UI before sending text (user=%d, thread=%s)",
-                user.id,
-                thread_id,
-            )
-            await handle_interactive_ui(context.bot, user.id, wid, thread_id)
-            # Small delay to let UI render in Telegram before text arrives
-            await asyncio.sleep(0.3)
-    except Exception as e:
-        logger.warning("interactive-UI precheck failed, continuing to injection: %s", e)
-
-    success, message = await session_manager.send_to_window(wid, text)
+    success, was_held, message = await _deliver_or_hold(
+        context.bot,
+        user.id,
+        thread_id,
+        wid,
+        text,
+        wait_for_ready=was_resumed,
+        reply_message=update.message,
+    )
+    if was_held:
+        return
     if not success:
         await safe_reply(update.message, f"❌ {message}")
         return
@@ -1038,11 +1090,151 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         )
         _bash_capture_tasks[(user.id, thread_id)] = task
 
-    # If in interactive mode, refresh the UI after sending text
-    interactive_window = get_interactive_window(user.id, thread_id)
-    if interactive_window and interactive_window == wid:
-        await asyncio.sleep(0.2)
-        await handle_interactive_ui(context.bot, user.id, wid, thread_id)
+
+# --- Window readiness and safe delivery helpers ---
+
+
+async def _wait_for_window_ready(
+    window_id: str,
+    timeout: float = _READY_POLL_TIMEOUT,
+    interval: float = _READY_POLL_INTERVAL,
+) -> Literal["ready", "interactive", "timeout"]:
+    """Poll a newly created window until Claude's input prompt or an interactive UI appears."""
+    deadline = time.monotonic() + timeout
+    while True:
+        pane_text = await tmux_manager.capture_pane(window_id)
+        if pane_text:
+            if is_interactive_ui(pane_text):
+                return "interactive"
+            if is_claude_ready(pane_text):
+                return "ready"
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return "timeout"
+        await asyncio.sleep(min(interval, remaining))
+
+
+async def _hold_and_notify(
+    bot: Bot,
+    user_id: int,
+    thread_id: int | None,
+    window_id: str,
+    text: str,
+    *,
+    reply_message: Message | None = None,
+    show_ui: bool = True,
+    notice: str = _HOLD_NOTICE,
+) -> None:
+    """Hold *text* for later delivery, ensure the interactive UI is shown, and notify once."""
+    is_first = hold_pending_message(user_id, thread_id, text)
+    if show_ui:
+        try:
+            await handle_interactive_ui(bot, user_id, window_id, thread_id)
+        except (TelegramError, OSError) as e:
+            logger.warning("Failed to display interactive UI while holding text: %s", e)
+    if is_first:
+        try:
+            if reply_message is not None:
+                await safe_reply(reply_message, notice)
+            else:
+                resolved_chat = session_manager.resolve_chat_id(user_id, thread_id)
+                await safe_send(
+                    bot,
+                    resolved_chat,
+                    notice,
+                    message_thread_id=thread_id,
+                )
+        except (TelegramError, OSError) as e:
+            logger.warning("Failed to send hold notice: %s", e)
+
+
+async def _deliver_or_hold(
+    bot: Bot,
+    user_id: int,
+    thread_id: int | None,
+    window_id: str,
+    text: str,
+    *,
+    wait_for_ready: bool = False,
+    reply_message: Message | None = None,
+) -> tuple[bool, bool, str]:
+    """Deliver *text* to *window_id*, or hold it if an interactive UI is open.
+
+    When *wait_for_ready* is True (first message after window creation/resume),
+    polls the pane until either an interactive UI appears or Claude's input
+    prompt is visible.
+
+    Returns ``(ok, was_held, message)``.
+    """
+    if wait_for_ready:
+        state = await _wait_for_window_ready(window_id)
+        if state == "interactive":
+            logger.info(
+                "Holding message while interactive UI is open after startup "
+                "(user=%d, window=%s, thread=%s)",
+                user_id,
+                window_id,
+                thread_id,
+            )
+            await _hold_and_notify(
+                bot,
+                user_id,
+                thread_id,
+                window_id,
+                text,
+                reply_message=reply_message,
+                show_ui=True,
+            )
+            return True, True, "held"
+        if state == "timeout":
+            logger.warning(
+                "Timed out waiting for Claude prompt in window %s; holding message",
+                window_id,
+            )
+            await _hold_and_notify(
+                bot,
+                user_id,
+                thread_id,
+                window_id,
+                text,
+                reply_message=reply_message,
+                show_ui=False,
+                notice=_STARTUP_HOLD_NOTICE,
+            )
+            return True, True, "held"
+    else:
+        pane_text = await tmux_manager.capture_pane(window_id)
+        if pane_text and is_interactive_ui(pane_text):
+            logger.info(
+                "Detected interactive UI before sending text; holding message "
+                "(user=%d, window=%s, thread=%s)",
+                user_id,
+                window_id,
+                thread_id,
+            )
+            await _hold_and_notify(
+                bot,
+                user_id,
+                thread_id,
+                window_id,
+                text,
+                reply_message=reply_message,
+                show_ui=True,
+            )
+            return True, True, "held"
+
+        if has_pending_messages(user_id, thread_id):
+            if pane_text and is_claude_ready(pane_text):
+                await deliver_pending_messages(bot, user_id, window_id, thread_id)
+                if has_pending_messages(user_id, thread_id):
+                    hold_pending_message(user_id, thread_id, text)
+                    return True, True, "held"
+            else:
+                hold_pending_message(user_id, thread_id, text)
+                return True, True, "held"
+
+    ok, msg = await session_manager.send_to_window(window_id, text)
+    return ok, False, msg
 
 
 # --- Window creation and auto-resume helpers ---
@@ -1209,30 +1401,33 @@ async def _ensure_window_or_resume(
     user_id: int,
     thread_id: int | None,
     wid: str,
-) -> str | None:
+) -> tuple[str | None, bool]:
     """Ensure the bound tmux window is live, auto-resuming if it was stopped.
 
-    Returns the active window_id (original or newly created after resume),
-    or None if the window could not be resumed and was unbound.
+    Returns ``(window_id, was_resumed)`` where ``window_id`` is None if the
+    window could not be resumed and was unbound, and ``was_resumed`` is True
+    only when a new window was just created by auto-resume.
     """
     w = await tmux_manager.find_window_by_id(wid)
     if w:
-        return wid
+        return wid, False
 
     if thread_id is not None:
         lock = _resume_locks.setdefault((user_id, thread_id), asyncio.Lock())
         async with lock:
             current_wid = session_manager.get_window_for_thread(user_id, thread_id)
             if current_wid is None:
-                return None
+                return None, False
             if isinstance(current_wid, str) and current_wid != wid:
                 wid = current_wid
             w = await tmux_manager.find_window_by_id(wid)
             if w:
-                return wid
-            return await _resume_or_unbind(message, user_id, thread_id, wid)
+                return wid, False
+            resumed = await _resume_or_unbind(message, user_id, thread_id, wid)
+            return resumed, resumed is not None
 
-    return await _resume_or_unbind(message, user_id, thread_id, wid)
+    resumed = await _resume_or_unbind(message, user_id, thread_id, wid)
+    return resumed, resumed is not None
 
 
 async def _create_and_bind_window(
@@ -1265,8 +1460,9 @@ async def _create_and_bind_window(
                 query,
                 f"✅ {message}\n\n{status}. Send messages here.",
             )
+            await query.answer("Created")
 
-            # Send pending text if any
+            # Send pending text if any (wait for Claude to be ready or hold on prompt)
             pending_text = (
                 context.user_data.get("_pending_thread_text")
                 if context.user_data
@@ -1281,11 +1477,15 @@ async def _create_and_bind_window(
                 if context.user_data is not None:
                     context.user_data.pop("_pending_thread_text", None)
                     context.user_data.pop("_pending_thread_id", None)
-                send_ok, send_msg = await session_manager.send_to_window(
+                send_ok, was_held, send_msg = await _deliver_or_hold(
+                    context.bot,
+                    user.id,
+                    pending_thread_id,
                     created_wid,
                     pending_text,
+                    wait_for_ready=True,
                 )
-                if not send_ok:
+                if not was_held and not send_ok:
                     logger.warning("Failed to forward pending text: %s", send_msg)
                     resolved_chat = session_manager.resolve_chat_id(
                         user.id, pending_thread_id
@@ -1298,9 +1498,9 @@ async def _create_and_bind_window(
                     )
             elif context.user_data is not None:
                 context.user_data.pop("_pending_thread_id", None)
-        else:
-            # Should not happen in topic-only mode, but handle gracefully
-            await safe_edit(query, f"✅ {message}")
+            return
+        # Should not happen in topic-only mode, but handle gracefully
+        await safe_edit(query, f"✅ {message}")
     else:
         await safe_edit(query, f"❌ {message}")
         if pending_thread_id is not None and context.user_data is not None:
@@ -1663,10 +1863,15 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             context.user_data.pop("_pending_thread_text", None)
             context.user_data.pop("_pending_thread_id", None)
         if pending_text:
-            send_ok, send_msg = await session_manager.send_to_window(
-                selected_wid, pending_text
+            send_ok, was_held, send_msg = await _deliver_or_hold(
+                context.bot,
+                user.id,
+                thread_id,
+                selected_wid,
+                pending_text,
+                wait_for_ready=False,
             )
-            if not send_ok:
+            if not was_held and not send_ok:
                 logger.warning("Failed to forward pending text: %s", send_msg)
                 resolved_chat = session_manager.resolve_chat_id(user.id, thread_id)
                 await safe_send(
@@ -1740,6 +1945,44 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             await query.answer("Failed to refresh", show_alert=True)
 
     elif data == "noop":
+        await query.answer()
+
+    # Interactive UI: Approve / Deny quick buttons
+    elif data.startswith((CB_ASK_APPROVE, CB_ASK_DENY)):
+        is_approve = data.startswith(CB_ASK_APPROVE)
+        prefix = CB_ASK_APPROVE if is_approve else CB_ASK_DENY
+        window_id = data[len(prefix) :]
+        thread_id = _get_thread_id(update)
+        w = await tmux_manager.find_window_by_id(window_id)
+        if not w:
+            await query.answer("Window no longer exists", show_alert=True)
+            return
+        pane_text = await tmux_manager.capture_pane(w.window_id)
+        keys = plan_choice(pane_text or "", "yes" if is_approve else "no")
+        if keys is None:
+            await query.answer("Could not read the prompt; use ⋯ More")
+            return
+        for idx, key in enumerate(keys):
+            await tmux_manager.send_keys(w.window_id, key, enter=False, literal=False)
+            if idx < len(keys) - 1:
+                await asyncio.sleep(0.1)
+        if keys == ["Escape"]:
+            await clear_interactive_msg(user.id, context.bot, thread_id)
+        else:
+            await asyncio.sleep(0.5)
+            still_open = await handle_interactive_ui(
+                context.bot, user.id, window_id, thread_id
+            )
+            if not still_open:
+                await clear_interactive_msg(user.id, context.bot, thread_id)
+        await query.answer("✅ Approved" if is_approve else "❌ Denied")
+
+    # Interactive UI: toggle More navigation rows
+    elif data.startswith(CB_ASK_MORE):
+        window_id = data[len(CB_ASK_MORE) :]
+        thread_id = _get_thread_id(update)
+        toggle_interactive_expanded(user.id, thread_id)
+        await handle_interactive_ui(context.bot, user.id, window_id, thread_id)
         await query.answer()
 
     # Interactive UI: Up arrow

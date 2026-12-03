@@ -24,14 +24,16 @@ from telegram import Bot
 from telegram.error import BadRequest
 
 from ..session import session_manager
-from ..terminal_parser import is_interactive_ui, parse_status_line
+from ..terminal_parser import is_claude_ready, is_interactive_ui, parse_status_line
 from ..tmux_manager import tmux_manager
+from .cleanup import clear_topic_state
 from .interactive_ui import (
     clear_interactive_msg,
+    deliver_pending_messages,
     get_interactive_window,
     handle_interactive_ui,
+    has_pending_messages,
 )
-from .cleanup import clear_topic_state
 from .message_queue import enqueue_status_update, get_message_queue
 
 logger = logging.getLogger(__name__)
@@ -105,6 +107,10 @@ async def update_status_message(
         )
         await handle_interactive_ui(bot, user_id, window_id, thread_id)
         return
+
+    # Deliver held messages once no interactive UI is open and Claude is ready
+    if has_pending_messages(user_id, thread_id) and is_claude_ready(pane_text):
+        await deliver_pending_messages(bot, user_id, window_id, thread_id)
 
     # Normal status line check — skip if queue is non-empty
     if skip_status:
