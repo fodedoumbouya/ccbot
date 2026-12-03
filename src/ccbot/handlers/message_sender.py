@@ -11,6 +11,7 @@ Functions:
   - safe_reply: Reply with formatting, fallback to plain text
   - safe_edit: Edit message with formatting, fallback to plain text
   - safe_send: Send message with formatting, fallback to plain text
+  - report_thread_not_found: Record a missing-topic strike on "message thread not found"
   - ack_message: Best-effort emoji reaction on accepted user messages
   - clear_ack_reactions: Remove ack reactions for a topic after answer delivery
   - discard_ack_reactions: Drop tracked ack message IDs without API calls
@@ -30,7 +31,7 @@ from telegram import (
     Message,
     ReactionTypeEmoji,
 )
-from telegram.error import RetryAfter
+from telegram.error import BadRequest, RetryAfter
 
 from ..config import config
 from ..markdown_v2 import convert_markdown
@@ -61,6 +62,36 @@ PARSE_MODE = "MarkdownV2"
 NO_LINK_PREVIEW = LinkPreviewOptions(is_disabled=True)
 
 
+def _is_thread_not_found_error(exc: BaseException) -> bool:
+    """Return True if exc is a Telegram BadRequest indicating a missing topic."""
+    return (
+        isinstance(exc, BadRequest) and "message thread not found" in str(exc).lower()
+    )
+
+
+def report_thread_not_found(
+    exc: BaseException,
+    chat_id: int | None,
+    thread_id: int | None,
+    *,
+    user_id: int | None = None,
+) -> bool:
+    """Mark a topic missing (1 strike) if exc is 'message thread not found'.
+
+    Returns True when exc matched 'message thread not found', False otherwise.
+    """
+    if not _is_thread_not_found_error(exc):
+        return False
+    if isinstance(thread_id, int) and not isinstance(thread_id, bool):
+        from .status_polling import mark_topic_missing, mark_topic_missing_by_chat
+
+        if isinstance(user_id, int) and not isinstance(user_id, bool):
+            mark_topic_missing(user_id, thread_id)
+        elif isinstance(chat_id, int) and not isinstance(chat_id, bool):
+            mark_topic_missing_by_chat(chat_id, thread_id)
+    return True
+
+
 async def send_with_fallback(
     bot: Bot,
     chat_id: int,
@@ -73,6 +104,7 @@ async def send_with_fallback(
     RetryAfter is re-raised for caller handling.
     """
     kwargs.setdefault("link_preview_options", NO_LINK_PREVIEW)
+    thread_id = kwargs.get("message_thread_id")
     try:
         return await bot.send_message(
             chat_id=chat_id,
@@ -82,15 +114,19 @@ async def send_with_fallback(
         )
     except RetryAfter:
         raise
-    except Exception:
+    except Exception as e:
+        if report_thread_not_found(e, chat_id, thread_id):
+            logger.error(f"Failed to send message to {chat_id}: {e}")
+            return None
         try:
             return await bot.send_message(
                 chat_id=chat_id, text=strip_sentinels(text), **kwargs
             )
         except RetryAfter:
             raise
-        except Exception as e:
-            logger.error(f"Failed to send message to {chat_id}: {e}")
+        except Exception as e2:
+            report_thread_not_found(e2, chat_id, thread_id)
+            logger.error(f"Failed to send message to {chat_id}: {e2}")
             return None
 
 
@@ -133,12 +169,19 @@ async def send_photo(
     except RetryAfter:
         raise
     except Exception as e:
+        report_thread_not_found(e, chat_id, kwargs.get("message_thread_id"))
         logger.error("Failed to send photo to %d: %s", chat_id, e)
 
 
 async def safe_reply(message: Message, text: str, **kwargs: Any) -> Message:
     """Reply with formatting, falling back to plain text on failure."""
     kwargs.setdefault("link_preview_options", NO_LINK_PREVIEW)
+    chat_id = getattr(message, "chat_id", None)
+    thread_id = kwargs.get(
+        "message_thread_id", getattr(message, "message_thread_id", None)
+    )
+    from_user = getattr(message, "from_user", None)
+    user_id = getattr(from_user, "id", None)
     try:
         return await message.reply_text(
             _ensure_formatted(text),
@@ -147,13 +190,17 @@ async def safe_reply(message: Message, text: str, **kwargs: Any) -> Message:
         )
     except RetryAfter:
         raise
-    except Exception:
+    except Exception as e:
+        if report_thread_not_found(e, chat_id, thread_id, user_id=user_id):
+            logger.error(f"Failed to reply: {e}")
+            raise
         try:
             return await message.reply_text(strip_sentinels(text), **kwargs)
         except RetryAfter:
             raise
-        except Exception as e:
-            logger.error(f"Failed to reply: {e}")
+        except Exception as e2:
+            report_thread_not_found(e2, chat_id, thread_id, user_id=user_id)
+            logger.error(f"Failed to reply: {e2}")
             raise
 
 
@@ -188,6 +235,7 @@ async def safe_send(
     kwargs.setdefault("link_preview_options", NO_LINK_PREVIEW)
     if message_thread_id is not None:
         kwargs.setdefault("message_thread_id", message_thread_id)
+    effective_thread_id = kwargs.get("message_thread_id")
     try:
         await bot.send_message(
             chat_id=chat_id,
@@ -197,15 +245,19 @@ async def safe_send(
         )
     except RetryAfter:
         raise
-    except Exception:
+    except Exception as e:
+        if report_thread_not_found(e, chat_id, effective_thread_id):
+            logger.error(f"Failed to send message to {chat_id}: {e}")
+            return
         try:
             await bot.send_message(
                 chat_id=chat_id, text=strip_sentinels(text), **kwargs
             )
         except RetryAfter:
             raise
-        except Exception as e:
-            logger.error(f"Failed to send message to {chat_id}: {e}")
+        except Exception as e2:
+            report_thread_not_found(e2, chat_id, effective_thread_id)
+            logger.error(f"Failed to send message to {chat_id}: {e2}")
 
 
 # Per-topic acknowledged user message IDs: (user_id, thread_id_or_0) -> [message_id, ...]

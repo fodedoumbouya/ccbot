@@ -3,7 +3,7 @@
 Verifies SessionManager.delete_session_transcript safety invariants
 (UUID check, projects-dir containment, symlink refusal, config toggle)
 and end-to-end wiring from topic_closed_handler and status_polling's
-Topic_id_invalid probe branch.
+deleted-topic probe branch.
 """
 
 import logging
@@ -249,6 +249,12 @@ class TestTopicCloseAndDeleteTranscriptWiring:
     async def test_topic_deleted_probe_deletes_transcript(
         self, isolated_sm: SessionManager
     ) -> None:
+        from ccbot.handlers.status_polling import (
+            _missing_topic_strikes,
+            _probe_topics,
+        )
+
+        _missing_topic_strikes.clear()
         projects_dir = session_mod.config.claude_projects_path
         jsonl, sibling = _create_transcript(projects_dir, "/work/app", VALID_UUID)
 
@@ -259,8 +265,8 @@ class TestTopicCloseAndDeleteTranscriptWiring:
         isolated_sm.bind_thread(1, 55, "@8", window_name="app")
 
         bot = AsyncMock()
-        bot.unpin_all_forum_topic_messages = AsyncMock(
-            side_effect=BadRequest("Topic_id_invalid")
+        bot.edit_message_reply_markup = AsyncMock(
+            side_effect=BadRequest("Bad Request: message to edit not found")
         )
 
         with (
@@ -274,8 +280,13 @@ class TestTopicCloseAndDeleteTranscriptWiring:
             mock_tmux.find_window_by_id = AsyncMock(return_value=None)
             mock_tmux.kill_window = AsyncMock()
 
-            from ccbot.handlers.status_polling import _probe_topics
+            # Strike 1: not yet confirmed deleted
+            await _probe_topics(bot)
+            assert isolated_sm.get_window_for_thread(1, 55) == "@8"
+            assert jsonl.exists()
+            assert sibling.exists()
 
+            # Strike 2: confirmed deleted — cleans up state and transcript
             await _probe_topics(bot)
 
         assert isolated_sm.get_window_for_thread(1, 55) is None
