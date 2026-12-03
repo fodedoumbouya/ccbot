@@ -26,6 +26,7 @@ import fcntl
 import json
 import logging
 import re
+import shutil
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -40,6 +41,11 @@ from .transcript_parser import TranscriptParser
 from .utils import atomic_write_json
 
 logger = logging.getLogger(__name__)
+
+# Claude session IDs are UUIDs (JSONL filename stems)
+_UUID_RE = re.compile(
+    r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+)
 
 
 @dataclass
@@ -796,6 +802,120 @@ class SessionManager:
             logger.debug("Found session via glob: %s", matches[0])
             return matches[0]
         return None
+
+    def delete_session_transcript(self, session_id: str, cwd: str) -> bool:
+        """Delete a session's transcript JSONL file and sibling subagent dir.
+
+        Safety invariants:
+          - No-op when ``config.delete_transcripts`` is False.
+          - ``session_id`` must be a strict UUID.
+          - Only deletes a file named ``<session_id>.jsonl`` and an optional
+            sibling directory named ``<session_id>`` whose resolved paths live
+            strictly inside ``config.claude_projects_path``.
+          - Never follows symlinks out of ``config.claude_projects_path`` (and
+            refuses symlinked transcript files/directories altogether).
+        """
+        if not config.delete_transcripts:
+            return False
+        if not session_id or not _UUID_RE.fullmatch(session_id):
+            logger.debug(
+                "Ignoring transcript deletion for non-UUID session_id: %r",
+                session_id,
+            )
+            return False
+
+        try:
+            projects_root = config.claude_projects_path.resolve()
+        except OSError as e:
+            logger.debug("Could not resolve claude_projects_path: %s", e)
+            return False
+
+        file_path = self.find_session_file(session_id, cwd)
+        if file_path is None:
+            return False
+
+        expected_name = f"{session_id}.jsonl"
+        if file_path.name != expected_name:
+            logger.warning(
+                "Refusing to delete unexpected transcript filename: %s", file_path
+            )
+            return False
+
+        if file_path.is_symlink() or file_path.parent.is_symlink():
+            logger.warning("Refusing to delete symlink transcript path: %s", file_path)
+            return False
+
+        try:
+            resolved_file = file_path.resolve(strict=True)
+            resolved_parent = file_path.parent.resolve(strict=True)
+        except OSError as e:
+            logger.debug(
+                "Transcript file disappeared before deletion (%s): %s", file_path, e
+            )
+            return False
+
+        if (
+            resolved_file.name != expected_name
+            or resolved_file == projects_root
+            or resolved_parent == projects_root
+            or not resolved_file.is_relative_to(projects_root)
+            or not resolved_parent.is_relative_to(projects_root)
+        ):
+            logger.warning(
+                "Refusing to delete transcript outside %s: %s (resolved=%s)",
+                projects_root,
+                file_path,
+                resolved_file,
+            )
+            return False
+
+        deleted_any = False
+        try:
+            if resolved_file.is_file():
+                resolved_file.unlink()
+                deleted_any = True
+        except OSError as e:
+            logger.warning(
+                "Failed to delete transcript file %s for session %s: %s",
+                resolved_file,
+                session_id,
+                e,
+            )
+
+        sibling_dir = resolved_parent / session_id
+        if sibling_dir.is_symlink():
+            logger.warning("Refusing to delete symlink transcript dir: %s", sibling_dir)
+        elif sibling_dir.is_dir():
+            try:
+                resolved_dir = sibling_dir.resolve(strict=True)
+            except OSError:
+                resolved_dir = None
+            if (
+                resolved_dir is not None
+                and resolved_dir.name == session_id
+                and resolved_dir != projects_root
+                and resolved_dir.is_relative_to(projects_root)
+            ):
+                try:
+                    shutil.rmtree(resolved_dir)
+                    deleted_any = True
+                except OSError as e:
+                    logger.warning(
+                        "Failed to delete transcript dir %s for session %s: %s",
+                        resolved_dir,
+                        session_id,
+                        e,
+                    )
+            else:
+                logger.warning(
+                    "Refusing to delete sibling dir outside %s: %s",
+                    projects_root,
+                    sibling_dir,
+                )
+
+        if deleted_any:
+            logger.info("Deleted transcript for session %s", session_id)
+        return deleted_any
 
     def get_session_file_mtime(self, window_id: str) -> float:
         """Return the mtime of a window's session transcript JSONL, or 0.0."""

@@ -138,6 +138,7 @@ from .handlers.message_queue import (
 from .handlers.message_sender import (
     NO_LINK_PREVIEW,
     ack_message,
+    discard_ack_reactions,
     safe_edit,
     safe_reply,
     safe_send,
@@ -455,6 +456,9 @@ async def topic_closed_handler(
 
     wid = session_manager.get_window_for_thread(user.id, thread_id)
     if wid:
+        ws = session_manager.window_states.get(wid)
+        session_id = ws.session_id if ws else ""
+        cwd = ws.cwd if ws else ""
         display = session_manager.get_display_name(wid)
         w = await tmux_manager.find_window_by_id(wid)
         if w:
@@ -477,8 +481,11 @@ async def topic_closed_handler(
         await session_manager.remove_session_map_entry(wid)
         # Clean up all memory state for this topic
         await clear_topic_state(user.id, thread_id, context.bot, context.user_data)
+        if session_id:
+            session_manager.delete_session_transcript(session_id, cwd)
     else:
         clear_pending_messages(user.id, thread_id)
+        discard_ack_reactions(user.id, thread_id)
         logger.debug(
             "Topic closed: no binding (user=%d, thread=%d)", user.id, thread_id
         )
@@ -2265,6 +2272,7 @@ async def handle_new_message(msg: NewMessage, bot: Bot) -> None:
                 text=msg.text,
                 thread_id=thread_id,
                 image_data=msg.image_data,
+                role=msg.role,
             )
 
             # Update user's read offset to current file position

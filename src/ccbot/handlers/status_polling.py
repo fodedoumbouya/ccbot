@@ -152,6 +152,50 @@ async def update_status_message(
     # If no status line, keep existing status message (don't clear on transient state)
 
 
+async def _probe_topics(bot: Bot) -> None:
+    """Probe bound topics via Telegram API and clean up any deleted ones."""
+    for user_id, thread_id, wid in list(session_manager.iter_thread_bindings()):
+        try:
+            await bot.unpin_all_forum_topic_messages(
+                chat_id=session_manager.resolve_chat_id(user_id, thread_id),
+                message_thread_id=thread_id,
+            )
+        except BadRequest as e:
+            if "Topic_id_invalid" in str(e):
+                # Topic deleted — capture session info before state removal
+                ws = session_manager.window_states.get(wid)
+                session_id = ws.session_id if ws else ""
+                cwd = ws.cwd if ws else ""
+                w = await tmux_manager.find_window_by_id(wid)
+                if w:
+                    await tmux_manager.kill_window(w.window_id)
+                session_manager.unbind_thread(user_id, thread_id)
+                session_manager.remove_window_state(wid)
+                await session_manager.remove_session_map_entry(wid)
+                await clear_topic_state(user_id, thread_id, bot)
+                if session_id:
+                    session_manager.delete_session_transcript(session_id, cwd)
+                logger.info(
+                    "Topic deleted: killed window_id '%s' and "
+                    "unbound thread %d for user %d",
+                    wid,
+                    thread_id,
+                    user_id,
+                )
+            else:
+                logger.debug(
+                    "Topic probe error for %s: %s",
+                    wid,
+                    e,
+                )
+        except Exception as e:  # noqa: BLE001
+            logger.debug(
+                "Topic probe error for %s: %s",
+                wid,
+                e,
+            )
+
+
 async def status_poll_loop(bot: Bot) -> None:
     """Background task to poll terminal status for all thread-bound windows."""
     logger.info("Status polling started (interval: %ss)", STATUS_POLL_INTERVAL)
@@ -162,43 +206,7 @@ async def status_poll_loop(bot: Bot) -> None:
             now = time.monotonic()
             if now - last_topic_check >= TOPIC_CHECK_INTERVAL:
                 last_topic_check = now
-                for user_id, thread_id, wid in list(
-                    session_manager.iter_thread_bindings()
-                ):
-                    try:
-                        await bot.unpin_all_forum_topic_messages(
-                            chat_id=session_manager.resolve_chat_id(user_id, thread_id),
-                            message_thread_id=thread_id,
-                        )
-                    except BadRequest as e:
-                        if "Topic_id_invalid" in str(e):
-                            # Topic deleted — kill window, unbind, and clean up state
-                            w = await tmux_manager.find_window_by_id(wid)
-                            if w:
-                                await tmux_manager.kill_window(w.window_id)
-                            session_manager.unbind_thread(user_id, thread_id)
-                            session_manager.remove_window_state(wid)
-                            await session_manager.remove_session_map_entry(wid)
-                            await clear_topic_state(user_id, thread_id, bot)
-                            logger.info(
-                                "Topic deleted: killed window_id '%s' and "
-                                "unbound thread %d for user %d",
-                                wid,
-                                thread_id,
-                                user_id,
-                            )
-                        else:
-                            logger.debug(
-                                "Topic probe error for %s: %s",
-                                wid,
-                                e,
-                            )
-                    except Exception as e:
-                        logger.debug(
-                            "Topic probe error for %s: %s",
-                            wid,
-                            e,
-                        )
+                await _probe_topics(bot)
 
             for user_id, thread_id, wid in list(session_manager.iter_thread_bindings()):
                 try:

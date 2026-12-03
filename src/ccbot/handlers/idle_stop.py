@@ -26,6 +26,7 @@ from ..terminal_parser import is_interactive_ui, parse_status_line
 from ..tmux_manager import tmux_manager
 from .interactive_ui import clear_interactive_mode
 from .message_queue import clear_final_text_for_window, clear_status_msg_info
+from .message_sender import discard_ack_reactions
 
 logger = logging.getLogger(__name__)
 
@@ -117,6 +118,7 @@ async def check_idle_windows(now: float | None = None) -> list[str]:
             if bound_wid == wid:
                 clear_status_msg_info(uid, tid)
                 clear_interactive_mode(uid, tid)
+                discard_ack_reactions(uid, tid)
 
         logger.info(
             "Suspended idle window %s (%s, session=%s, idle=%.0fs, "

@@ -100,7 +100,8 @@ ALLOWED_USERS=your_telegram_user_id
 | `CCBOT_FINAL_ONLY` | `false` | Only send Claude's final text answer per turn (`true` suppresses intermediate narration) |
 | `CCBOT_IDLE_TIMEOUT` | `1800` | Seconds of inactivity before stopping an idle tmux window (`0` disables); auto-resumed on next message |
 | `CCBOT_DEFAULT_DIR` | _(none)_ | Default working directory for new unbound topics (skips directory browser when no unbound windows exist) |
-| `CCBOT_ACK_REACTION` | `👀` | Emoji reaction added to accepted user messages (empty string disables) |
+| `CCBOT_ACK_REACTION` | `👀` | Emoji reaction added to accepted user messages and cleared when Claude answers (empty string disables) |
+| `CCBOT_DELETE_TRANSCRIPTS` | `true` | Delete Claude Code session transcripts when a topic is closed or deleted (`false` keeps files) |
 | `CCBOT_TRANSCRIBE_COMMAND` | _(none)_ | Local command for voice transcription (receives OGG path as last arg; overrides OpenAI) |
 | `OPENAI_API_KEY` | _(none)_ | OpenAI API key for voice message transcription |
 | `OPENAI_BASE_URL` | `https://api.openai.com/v1` | OpenAI API base URL (for proxies or compatible APIs) |

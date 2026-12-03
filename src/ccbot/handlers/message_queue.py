@@ -35,6 +35,7 @@ from ..tmux_manager import tmux_manager
 from .message_sender import (
     NO_LINK_PREVIEW,
     PARSE_MODE,
+    clear_ack_reactions,
     send_photo,
     send_with_fallback,
     strip_sentinels,
@@ -64,6 +65,7 @@ class MessageTask:
     parts: list[str] = field(default_factory=list)
     tool_use_id: str | None = None
     content_type: str = "text"
+    role: str = "assistant"
     thread_id: int | None = None  # Telegram topic thread_id for targeted send
     image_data: list[tuple[str, bytes]] | None = None  # From tool_result images
 
@@ -139,6 +141,11 @@ def _inspect_queue(queue: asyncio.Queue[MessageTask]) -> list[MessageTask]:
     return items
 
 
+def _is_answer_text_task(task: MessageTask) -> bool:
+    """Return True if a content task represents Claude's answer text."""
+    return task.content_type == "text" and task.role == "assistant"
+
+
 def _can_merge_tasks(base: MessageTask, candidate: MessageTask) -> bool:
     """Check if two content tasks can be merged."""
     if base.window_id != candidate.window_id:
@@ -174,6 +181,7 @@ async def _merge_content_tasks(
     merged_parts = list(first.parts)
     current_length = sum(len(p) for p in merged_parts)
     merge_count = 0
+    has_answer = _is_answer_text_task(first)
 
     async with lock:
         items = _inspect_queue(queue)
@@ -194,6 +202,7 @@ async def _merge_content_tasks(
 
             merged_parts.extend(task.parts)
             current_length += task_length
+            has_answer = has_answer or _is_answer_text_task(task)
             merge_count += 1
 
         # Put remaining items back into the queue
@@ -212,7 +221,8 @@ async def _merge_content_tasks(
             window_id=first.window_id,
             parts=merged_parts,
             tool_use_id=first.tool_use_id,
-            content_type=first.content_type,
+            content_type="text" if has_answer else first.content_type,
+            role="assistant" if has_answer else first.role,
             thread_id=first.thread_id,
         ),
         merge_count,
@@ -445,7 +455,11 @@ async def _process_content_task(bot: Bot, user_id: int, task: MessageTask) -> No
     # 4. Send images if present (from tool_result with base64 image blocks)
     await _send_task_images(bot, chat_id, task)
 
-    # 5. After content, check and send status
+    # 5. Clear ack reactions once Claude's answer text has been sent
+    if last_msg_id is not None and _is_answer_text_task(task):
+        await clear_ack_reactions(bot, chat_id, user_id, task.thread_id)
+
+    # 6. After content, check and send status
     await _check_and_send_status(bot, user_id, wid, task.thread_id)
 
 
@@ -667,6 +681,7 @@ async def enqueue_content_message(
     text: str | None = None,
     thread_id: int | None = None,
     image_data: list[tuple[str, bytes]] | None = None,
+    role: str = "assistant",
 ) -> None:
     """Enqueue a content message task."""
     logger.debug(
@@ -684,6 +699,7 @@ async def enqueue_content_message(
         parts=parts,
         tool_use_id=tool_use_id,
         content_type=content_type,
+        role=role,
         thread_id=thread_id,
         image_data=image_data,
     )

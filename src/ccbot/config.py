@@ -139,6 +139,12 @@ class Config:
         # Emoji reaction placed on accepted user messages (empty string disables)
         self.ack_reaction: str = os.getenv("CCBOT_ACK_REACTION", "👀").strip()
 
+        # Delete Claude Code session transcripts when a topic is closed or deleted
+        # When False, transcript files are kept on disk
+        self.delete_transcripts = (
+            os.getenv("CCBOT_DELETE_TRANSCRIPTS", "true").lower() != "false"
+        )
+
         # Scrub sensitive vars from os.environ so child processes never inherit them.
         # Values are already captured in Config attributes above.
         for var in SENSITIVE_ENV_VARS:
