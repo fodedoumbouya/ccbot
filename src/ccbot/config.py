@@ -96,6 +96,18 @@ class Config:
             os.getenv("CCBOT_SHOW_TOOL_CALLS", "true").lower() != "false"
         )
 
+        # Show Claude Code status-line messages (spinner / completion line) in Telegram
+        # When False, status-line updates are suppressed
+        self.show_status = os.getenv("CCBOT_SHOW_STATUS", "true").lower() != "false"
+
+        # Show Claude Code thinking blocks in Telegram
+        # When False, thinking blocks are suppressed
+        self.show_thinking = os.getenv("CCBOT_SHOW_THINKING", "true").lower() != "false"
+
+        # Only send Claude's final text answer for each turn
+        # When True, intermediate assistant narration is buffered/suppressed
+        self.final_only = os.getenv("CCBOT_FINAL_ONLY", "false").lower() == "true"
+
         # Show hidden (dot) directories in directory browser
         self.show_hidden_dirs = (
             os.getenv("CCBOT_SHOW_HIDDEN_DIRS", "").lower() == "true"

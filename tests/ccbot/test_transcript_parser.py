@@ -527,3 +527,43 @@ class TestParseEntries:
         result, pending = TranscriptParser.parse_entries(entries)
         user_entries = [e for e in result if e.role == "user"]
         assert len(user_entries) == 0
+
+    def test_stop_reason_extracted_for_assistant_text(
+        self, make_jsonl_entry, make_text_block
+    ):
+        entries = [
+            make_jsonl_entry(
+                "assistant",
+                [make_text_block("Final answer.")],
+                stop_reason="end_turn",
+            ),
+            make_jsonl_entry(
+                "assistant",
+                [make_text_block("Let me check...")],
+                stop_reason="tool_use",
+            ),
+            make_jsonl_entry(
+                "assistant",
+                [make_text_block("No stop reason")],
+            ),
+        ]
+        result, _ = TranscriptParser.parse_entries(entries)
+        assert [e.stop_reason for e in result] == ["end_turn", "tool_use", None]
+
+    def test_stop_reason_not_end_turn_when_tool_use_in_same_entry(
+        self, make_jsonl_entry, make_text_block, make_tool_use_block
+    ):
+        entries = [
+            make_jsonl_entry(
+                "assistant",
+                [
+                    make_text_block("Checking..."),
+                    make_tool_use_block("t1", "Read", {"file_path": "a.py"}),
+                ],
+                stop_reason="end_turn",
+            )
+        ]
+        result, _ = TranscriptParser.parse_entries(entries, pending_tools={})
+        text_entries = [e for e in result if e.content_type == "text"]
+        assert len(text_entries) == 1
+        assert text_entries[0].stop_reason is None

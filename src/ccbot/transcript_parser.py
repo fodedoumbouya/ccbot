@@ -48,6 +48,7 @@ class ParsedEntry:
     image_data: list[tuple[str, bytes]] | None = (
         None  # For tool_result entries with images: (media_type, raw_bytes)
     )
+    stop_reason: str | None = None  # From assistant message.stop_reason
 
 
 @dataclass
@@ -498,9 +499,23 @@ class TranscriptParser:
             last_cmd_name = None
 
             if msg_type == "assistant":
+                raw_stop_reason = message.get("stop_reason")
+                entry_stop_reason = (
+                    raw_stop_reason if isinstance(raw_stop_reason, str) else None
+                )
+                has_tool_use = any(
+                    isinstance(b, dict) and b.get("type") == "tool_use" for b in content
+                )
+                last_text_idx = -1
+                for idx, block in enumerate(content):
+                    if isinstance(block, dict) and block.get("type") == "text":
+                        t = block.get("text", "").strip()
+                        if t and t != cls._NO_CONTENT_PLACEHOLDER:
+                            last_text_idx = idx
+
                 # Process content blocks
                 has_text = False
-                for block in content:
+                for idx, block in enumerate(content):
                     if not isinstance(block, dict):
                         continue
                     btype = block.get("type", "")
@@ -508,12 +523,24 @@ class TranscriptParser:
                     if btype == "text":
                         t = block.get("text", "").strip()
                         if t and t != cls._NO_CONTENT_PLACEHOLDER:
+                            block_stop_reason: str | None
+                            if has_tool_use:
+                                block_stop_reason = (
+                                    "tool_use"
+                                    if entry_stop_reason == "tool_use"
+                                    else None
+                                )
+                            elif idx == last_text_idx:
+                                block_stop_reason = entry_stop_reason
+                            else:
+                                block_stop_reason = None
                             result.append(
                                 ParsedEntry(
                                     role="assistant",
                                     text=t,
                                     content_type="text",
                                     timestamp=entry_timestamp,
+                                    stop_reason=block_stop_reason,
                                 )
                             )
                             has_text = True

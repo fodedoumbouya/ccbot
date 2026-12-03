@@ -27,6 +27,7 @@ from telegram import Bot
 from telegram.constants import ChatAction
 from telegram.error import RetryAfter
 
+from ..config import config
 from ..markdown_v2 import convert_markdown
 from ..session import session_manager
 from ..terminal_parser import parse_status_line
@@ -38,6 +39,7 @@ from .message_sender import (
     send_with_fallback,
     strip_sentinels,
 )
+from .response_builder import build_response_parts
 
 logger = logging.getLogger(__name__)
 
@@ -83,6 +85,26 @@ _flood_until: dict[int, float] = {}
 
 # Max seconds to wait for flood control before dropping tasks
 FLOOD_CONTROL_MAX_WAIT = 10
+
+# Safety timeout (seconds): flush buffered final-only text if no new activity arrives
+FINAL_TEXT_FLUSH_TIMEOUT = 120.0
+
+
+@dataclass
+class BufferedFinalText:
+    """Most recent assistant text buffered for a window in CCBOT_FINAL_ONLY mode."""
+
+    text: str
+    window_id: str
+    user_id: int
+    thread_id: int | None
+    updated_at: float
+    session_id: str = ""
+    stop_reason: str | None = None
+
+
+# Per-(user_id, window_id, thread_id_or_0) buffer for CCBOT_FINAL_ONLY mode
+_final_text_buffers: dict[tuple[int, str, int], BufferedFinalText] = {}
 
 
 def get_message_queue(user_id: int) -> asyncio.Queue[MessageTask] | None:
@@ -615,6 +637,8 @@ async def _check_and_send_status(
     thread_id: int | None = None,
 ) -> None:
     """Check terminal for status line and send status message if present."""
+    if not config.show_status:
+        return
     # Skip if there are more messages pending in the queue
     queue = _message_queues.get(user_id)
     if queue and not queue.empty():
@@ -673,7 +697,11 @@ async def enqueue_status_update(
     status_text: str | None,
     thread_id: int | None = None,
 ) -> None:
-    """Enqueue status update. Skipped if text unchanged or during flood control."""
+    """Enqueue status update. Skipped if disabled, text unchanged, or during flood control."""
+    # Skip status_update when status messages are disabled (still allow status_clear)
+    if status_text and not config.show_status:
+        return
+
     # Don't enqueue during flood control — they'd just be dropped
     flood_end = _flood_until.get(user_id, 0)
     if flood_end > time.monotonic():
@@ -723,6 +751,118 @@ def clear_tool_msg_ids_for_topic(user_id: int, thread_id: int | None = None) -> 
         _tool_msg_ids.pop(key, None)
 
 
+def buffer_final_text(
+    user_id: int,
+    window_id: str,
+    thread_id: int | None,
+    text: str,
+    *,
+    session_id: str = "",
+    stop_reason: str | None = None,
+    now: float | None = None,
+) -> None:
+    """Store the most recent assistant text for a window in CCBOT_FINAL_ONLY mode.
+
+    Replaces any previously buffered text for this window and refreshes its timestamp.
+    """
+    _final_text_buffers[(user_id, window_id, thread_id or 0)] = BufferedFinalText(
+        text=text,
+        window_id=window_id,
+        user_id=user_id,
+        thread_id=thread_id,
+        updated_at=time.monotonic() if now is None else now,
+        session_id=session_id,
+        stop_reason=stop_reason,
+    )
+
+
+def get_buffered_final_text(
+    user_id: int,
+    window_id: str,
+    thread_id: int | None = None,
+) -> BufferedFinalText | None:
+    """Return the currently buffered final-only text for a window, if any."""
+    return _final_text_buffers.get((user_id, window_id, thread_id or 0))
+
+
+def is_final_text_expired(
+    user_id: int,
+    window_id: str,
+    thread_id: int | None = None,
+    *,
+    now: float | None = None,
+) -> bool:
+    """Return True if buffered text has exceeded FINAL_TEXT_FLUSH_TIMEOUT without activity."""
+    entry = _final_text_buffers.get((user_id, window_id, thread_id or 0))
+    if entry is None:
+        return False
+    current = time.monotonic() if now is None else now
+    return (current - entry.updated_at) >= FINAL_TEXT_FLUSH_TIMEOUT
+
+
+async def flush_final_text(
+    bot: Bot,
+    user_id: int,
+    window_id: str,
+    thread_id: int | None = None,
+    *,
+    wait_for_delivery: bool = False,
+) -> bool:
+    """Flush and enqueue any buffered final-only text for a window.
+
+    Returns True if buffered text was flushed, False if buffer was empty.
+    When *wait_for_delivery* is True and the user's queue worker is active,
+    waits for the queue to drain so the text arrives before any subsequent
+    direct send (e.g. an interactive UI prompt).
+    """
+    entry = _final_text_buffers.pop((user_id, window_id, thread_id or 0), None)
+    if entry is None:
+        return False
+
+    parts = build_response_parts(entry.text, True, "text", "assistant")
+    await enqueue_content_message(
+        bot=bot,
+        user_id=user_id,
+        window_id=window_id,
+        parts=parts,
+        content_type="text",
+        text=entry.text,
+        thread_id=thread_id,
+    )
+    if wait_for_delivery:
+        queue = _message_queues.get(user_id)
+        worker = _queue_workers.get(user_id)
+        if queue is not None and worker is not None and not worker.done():
+            await queue.join()
+    return True
+
+
+def clear_final_text(
+    user_id: int,
+    window_id: str,
+    thread_id: int | None = None,
+) -> None:
+    """Discard any buffered final-only text for a specific (user, window, thread)."""
+    _final_text_buffers.pop((user_id, window_id, thread_id or 0), None)
+
+
+def clear_final_text_for_window(window_id: str) -> None:
+    """Discard any buffered final-only text associated with *window_id*."""
+    keys_to_remove = [key for key in _final_text_buffers if key[1] == window_id]
+    for key in keys_to_remove:
+        _final_text_buffers.pop(key, None)
+
+
+def clear_final_text_for_topic(user_id: int, thread_id: int | None = None) -> None:
+    """Discard any buffered final-only text associated with a specific topic."""
+    tid = thread_id or 0
+    keys_to_remove = [
+        key for key in _final_text_buffers if key[0] == user_id and key[2] == tid
+    ]
+    for key in keys_to_remove:
+        _final_text_buffers.pop(key, None)
+
+
 async def shutdown_workers() -> None:
     """Stop all queue workers (called during bot shutdown)."""
     for _, worker in list(_queue_workers.items()):
@@ -734,4 +874,5 @@ async def shutdown_workers() -> None:
     _queue_workers.clear()
     _message_queues.clear()
     _queue_locks.clear()
+    _final_text_buffers.clear()
     logger.info("Message queue workers stopped")

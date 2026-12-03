@@ -38,6 +38,7 @@ from .callback_data import (
     CB_ASK_TAB,
     CB_ASK_UP,
 )
+from .message_queue import clear_final_text_for_window, flush_final_text
 from .message_sender import NO_LINK_PREVIEW
 
 logger = logging.getLogger(__name__)
@@ -288,6 +289,9 @@ async def handle_interactive_ui(
     if not content:
         return False
 
+    # Flush any buffered final-only text (e.g. question text) before showing UI
+    await flush_final_text(bot, user_id, window_id, thread_id, wait_for_delivery=True)
+
     # Build message with navigation keyboard
     keyboard = _build_interactive_keyboard(
         window_id,
@@ -416,6 +420,7 @@ async def deliver_pending_messages(
             delivered += 1
             if pending_text.strip().lower() == "/clear":
                 session_manager.clear_window_session(window_id)
+                clear_final_text_for_window(window_id)
         else:
             logger.warning(
                 "Failed to deliver held message to window %s: %s",
