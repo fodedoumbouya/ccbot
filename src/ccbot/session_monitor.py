@@ -412,14 +412,22 @@ class SessionMonitor:
                 pass
         return window_to_session
 
-    async def _cleanup_all_stale_sessions(self) -> None:
-        """Clean up all tracked sessions not in current session_map (used on startup)."""
+    async def _cleanup_all_stale_sessions(
+        self, preserved_session_ids: set[str] | None = None
+    ) -> None:
+        """Clean up tracked sessions not in current session_map (used on startup).
+
+        Sessions in ``preserved_session_ids`` (e.g. suspended windows waiting
+        for auto-resume) keep their tracked byte offsets so resuming does not
+        replay old messages or miss new ones.
+        """
         current_map = await self._load_current_session_map()
         active_session_ids = set(current_map.values())
+        keep = active_session_ids | (preserved_session_ids or set())
 
         stale_sessions = []
         for session_id in self.state.tracked_sessions.keys():
-            if session_id not in active_session_ids:
+            if session_id not in keep:
                 stale_sessions.append(session_id)
 
         if stale_sessions:
@@ -431,12 +439,15 @@ class SessionMonitor:
                 self._file_mtimes.pop(session_id, None)
             self.state.save_if_dirty()
 
-    async def _detect_and_cleanup_changes(self) -> dict[str, str]:
+    async def _detect_and_cleanup_changes(
+        self, preserved_session_ids: set[str] | None = None
+    ) -> dict[str, str]:
         """Detect session_map changes and cleanup replaced/removed sessions.
 
         Returns current session_map for further processing.
         """
         current_map = await self._load_current_session_map()
+        keep = set(current_map.values()) | (preserved_session_ids or set())
 
         sessions_to_remove: set[str] = set()
 
@@ -450,7 +461,8 @@ class SessionMonitor:
                     old_session_id,
                     new_session_id,
                 )
-                sessions_to_remove.add(old_session_id)
+                if old_session_id not in keep:
+                    sessions_to_remove.add(old_session_id)
 
         # Check for deleted windows (window in old map but not in current)
         old_windows = set(self._last_session_map.keys())
@@ -459,6 +471,13 @@ class SessionMonitor:
 
         for window_id in deleted_windows:
             old_session_id = self._last_session_map[window_id]
+            if old_session_id in keep:
+                logger.debug(
+                    "Window '%s' removed from session_map; preserving tracked session %s",
+                    window_id,
+                    old_session_id,
+                )
+                continue
             logger.info(
                 "Window '%s' deleted, removing session %s",
                 window_id,
@@ -488,8 +507,10 @@ class SessionMonitor:
         # Deferred import to avoid circular dependency (cached once)
         from .session import session_manager
 
-        # Clean up all stale sessions on startup
-        await self._cleanup_all_stale_sessions()
+        # Clean up all stale sessions on startup (keep suspended sessions)
+        await self._cleanup_all_stale_sessions(
+            session_manager.get_suspended_session_ids()
+        )
         # Initialize last known session_map
         self._last_session_map = await self._load_current_session_map()
 
@@ -499,7 +520,8 @@ class SessionMonitor:
                 await session_manager.load_session_map()
 
                 # Detect session_map changes and cleanup replaced/removed sessions
-                current_map = await self._detect_and_cleanup_changes()
+                suspended_sids = session_manager.get_suspended_session_ids()
+                current_map = await self._detect_and_cleanup_changes(suspended_sids)
                 active_session_ids = set(current_map.values())
 
                 # Check for new messages (all I/O is async)

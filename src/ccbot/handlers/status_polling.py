@@ -59,6 +59,10 @@ async def update_status_message(
     Also detects permission prompt UIs (not triggered via JSONL) and enters
     interactive mode when found.
     """
+    ws = session_manager.window_states.get(window_id)
+    if ws and ws.suspended:
+        return
+
     w = await tmux_manager.find_window_by_id(window_id)
     if not w:
         # Window gone, enqueue clear (unless skipping status)
@@ -144,6 +148,8 @@ async def status_poll_loop(bot: Bot) -> None:
                             if w:
                                 await tmux_manager.kill_window(w.window_id)
                             session_manager.unbind_thread(user_id, thread_id)
+                            session_manager.remove_window_state(wid)
+                            await session_manager.remove_session_map_entry(wid)
                             await clear_topic_state(user_id, thread_id, bot)
                             logger.info(
                                 "Topic deleted: killed window_id '%s' and "
@@ -167,10 +173,29 @@ async def status_poll_loop(bot: Bot) -> None:
 
             for user_id, thread_id, wid in list(session_manager.iter_thread_bindings()):
                 try:
+                    ws = session_manager.window_states.get(wid)
+                    if ws and ws.suspended:
+                        continue
+
                     # Clean up stale bindings (window no longer exists)
                     w = await tmux_manager.find_window_by_id(wid)
                     if not w:
+                        if ws and ws.session_id and ws.cwd:
+                            # Window died externally, keep binding so next message auto-resumes
+                            session_manager.suspend_window(wid)
+                            await session_manager.remove_session_map_entry(wid)
+                            await clear_topic_state(user_id, thread_id, bot)
+                            logger.info(
+                                "Window %s gone but resumable (session=%s), "
+                                "marked suspended: user=%d thread=%d",
+                                wid,
+                                ws.session_id,
+                                user_id,
+                                thread_id,
+                            )
+                            continue
                         session_manager.unbind_thread(user_id, thread_id)
+                        session_manager.remove_window_state(wid)
                         await clear_topic_state(user_id, thread_id, bot)
                         logger.info(
                             "Cleaned up stale binding: user=%d thread=%d window_id=%s",

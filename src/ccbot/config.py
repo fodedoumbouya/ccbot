@@ -101,11 +101,28 @@ class Config:
             os.getenv("CCBOT_SHOW_HIDDEN_DIRS", "").lower() == "true"
         )
 
+        # Idle timeout in seconds before suspending inactive tmux windows (0 disables)
+        raw_idle_timeout = os.getenv("CCBOT_IDLE_TIMEOUT", "1800").strip()
+        try:
+            self.idle_timeout: int = int(raw_idle_timeout) if raw_idle_timeout else 1800
+        except ValueError as e:
+            raise ValueError(
+                f"CCBOT_IDLE_TIMEOUT must be an integer (seconds): {e}"
+            ) from e
+        if self.idle_timeout < 0:
+            raise ValueError("CCBOT_IDLE_TIMEOUT must be >= 0 (0 disables)")
+
+        # Optional default working directory for new unbound topics
+        raw_default_dir = os.getenv("CCBOT_DEFAULT_DIR", "").strip()
+        self.default_dir: str | None = raw_default_dir or None
+
         # OpenAI API for voice message transcription (optional)
         self.openai_api_key: str = os.getenv("OPENAI_API_KEY", "")
         self.openai_base_url: str = os.getenv(
             "OPENAI_BASE_URL", "https://api.openai.com/v1"
         )
+        # Local command for voice transcription (optional, overrides OpenAI when set)
+        self.transcribe_command: str = os.getenv("CCBOT_TRANSCRIBE_COMMAND", "").strip()
 
         # Scrub sensitive vars from os.environ so child processes never inherit them.
         # Values are already captured in Config attributes above.

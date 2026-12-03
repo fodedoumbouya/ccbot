@@ -342,3 +342,131 @@ class TestLoadSessionMapMigration:
 
         await mgr.load_session_map()
         assert mgr.get_window_state("@4").session_id == "sid-1"
+
+
+class TestSuspendedPersistence:
+    """Tests for WindowState.suspended persistence, migration, and activity tracking."""
+
+    def test_suspended_round_trip_to_state_file(self, monkeypatch, tmp_path) -> None:
+        state_file = tmp_path / "state.json"
+        monkeypatch.setattr(session_mod.config, "state_file", state_file)
+
+        mgr = SessionManager()
+        ws = mgr.get_window_state("@4")
+        ws.session_id = "11111111-2222-3333-4444-555555555555"
+        ws.cwd = "/proj"
+        ws.window_name = "proj"
+        mgr.bind_thread(100, 42, "@4", window_name="proj")
+        mgr.suspend_window("@4")
+
+        # Reload from disk into a fresh SessionManager
+        mgr2 = SessionManager()
+        reloaded = mgr2.window_states["@4"]
+        assert reloaded.suspended is True
+        assert reloaded.session_id == "11111111-2222-3333-4444-555555555555"
+        assert reloaded.cwd == "/proj"
+        assert reloaded.window_name == "proj"
+        assert mgr2.get_window_for_thread(100, 42) == "@4"
+
+    def test_load_old_state_file_without_suspended_field(
+        self, monkeypatch, tmp_path
+    ) -> None:
+        state_file = tmp_path / "state.json"
+        state_file.write_text(
+            json.dumps(
+                {
+                    "window_states": {
+                        "@2": {
+                            "session_id": "aaaa1111-2222-3333-4444-555555555555",
+                            "cwd": "/old/proj",
+                            "window_name": "old",
+                        }
+                    },
+                    "user_window_offsets": {},
+                    "thread_bindings": {"100": {"7": "@2"}},
+                    "window_display_names": {"@2": "old"},
+                    "group_chat_ids": {},
+                }
+            )
+        )
+        monkeypatch.setattr(session_mod.config, "state_file", state_file)
+
+        mgr = SessionManager()
+        ws = mgr.window_states["@2"]
+        assert ws.suspended is False
+        assert ws.session_id == "aaaa1111-2222-3333-4444-555555555555"
+        assert ws.cwd == "/old/proj"
+
+    @pytest.mark.asyncio
+    async def test_resolve_stale_ids_preserves_suspended(
+        self, mgr: SessionManager, monkeypatch, tmp_path
+    ) -> None:
+        ws = mgr.get_window_state("@8")
+        ws.session_id = "sid-susp"
+        ws.cwd = "/proj"
+        ws.window_name = "proj"
+        ws.suspended = True
+        mgr.bind_thread(100, 55, "@8", window_name="proj")
+        mgr.user_window_offsets = {100: {"@8": 999}}
+
+        async def fake_list_windows() -> list[TmuxWindow]:
+            return []
+
+        monkeypatch.setattr(session_mod.tmux_manager, "list_windows", fake_list_windows)
+        monkeypatch.setattr(
+            session_mod.config, "session_map_file", tmp_path / "no_map.json"
+        )
+
+        await mgr.resolve_stale_ids()
+
+        assert "@8" in mgr.window_states
+        assert mgr.window_states["@8"].suspended is True
+        assert mgr.get_window_for_thread(100, 55) == "@8"
+        assert mgr.user_window_offsets[100]["@8"] == 999
+
+    @pytest.mark.asyncio
+    async def test_load_session_map_preserves_suspended_window_state(
+        self, mgr: SessionManager, monkeypatch, tmp_path
+    ) -> None:
+        ws = mgr.get_window_state("@8")
+        ws.session_id = "sid-susp"
+        ws.cwd = "/proj"
+        ws.suspended = True
+
+        map_file = tmp_path / "session_map.json"
+        map_file.write_text(json.dumps({}))
+        monkeypatch.setattr(session_mod.config, "session_map_file", map_file)
+
+        await mgr.load_session_map()
+
+        assert "@8" in mgr.window_states
+        assert mgr.window_states["@8"].suspended is True
+
+    def test_get_window_last_activity_uses_newest_of_jsonl_and_sent(
+        self, mgr: SessionManager, monkeypatch, tmp_path
+    ) -> None:
+        import os
+
+        monkeypatch.setattr(session_mod.config, "claude_projects_path", tmp_path)
+        cwd = "/tmp/my_proj"
+        sid = "11111111-2222-3333-4444-555555555555"
+        encoded = mgr._encode_cwd(cwd)
+        proj_dir = tmp_path / encoded
+        proj_dir.mkdir()
+        jsonl = proj_dir / f"{sid}.jsonl"
+        jsonl.write_text("{}\n")
+        os.utime(jsonl, (1000.0, 1000.0))
+
+        ws = mgr.get_window_state("@3")
+        ws.session_id = sid
+        ws.cwd = cwd
+
+        assert mgr.get_window_last_activity("@3") == 1000.0
+
+        # Newer sent message wins
+        mgr.record_window_activity("@3", timestamp=1500.0)
+        assert mgr.get_window_last_activity("@3") == 1500.0
+
+        # Newer JSONL mtime wins
+        os.utime(jsonl, (2000.0, 2000.0))
+        assert mgr.get_window_last_activity("@3") == 2000.0

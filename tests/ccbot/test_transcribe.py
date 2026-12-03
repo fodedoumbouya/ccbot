@@ -22,6 +22,7 @@ def mock_config():
     with patch.object(transcribe, "config") as cfg:
         cfg.openai_api_key = "sk-test-key"
         cfg.openai_base_url = "https://api.openai.com/v1"
+        cfg.transcribe_command = ""
         yield cfg
 
 
@@ -121,3 +122,72 @@ class TestCloseClient:
         assert transcribe._client is None
         await transcribe.close_client()
         assert transcribe._client is None
+
+
+class TestTranscribeCommand:
+    """Tests for local CCBOT_TRANSCRIBE_COMMAND execution (no network)."""
+
+    @pytest.mark.asyncio
+    async def test_command_success_and_cleans_up_temp_file(self, mock_config, tmp_path):
+        record_file = tmp_path / "recorded_path.txt"
+        script = tmp_path / "fake_transcribe.sh"
+        script.write_text(
+            "#!/bin/sh\n"
+            f'printf "%s" "$2" > "{record_file}"\n'
+            'test "$1" = "--flag" || exit 2\n'
+            'test -s "$2" || exit 3\n'
+            'printf "  hello from local whisper  \\n"\n'
+        )
+        script.chmod(0o755)
+        mock_config.transcribe_command = f"{script} --flag"
+
+        result = await transcribe.transcribe_voice(b"OggS-fake-audio")
+
+        assert result == "hello from local whisper"
+        tmp_audio_path = tmp_path / record_file.read_text()
+        assert not tmp_audio_path.exists()
+
+    @pytest.mark.asyncio
+    async def test_command_empty_output_raises_value_error(self, mock_config, tmp_path):
+        script = tmp_path / "empty.sh"
+        script.write_text("#!/bin/sh\nprintf '   \\n'\n")
+        script.chmod(0o755)
+        mock_config.transcribe_command = str(script)
+
+        with pytest.raises(ValueError, match="Empty transcription"):
+            await transcribe.transcribe_voice(b"OggS-fake-audio")
+
+    @pytest.mark.asyncio
+    async def test_command_nonzero_exit_raises_short_error_without_audio(
+        self, mock_config, tmp_path
+    ):
+        script = tmp_path / "fail.sh"
+        script.write_text("#!/bin/sh\necho 'model not found' >&2\nexit 1\n")
+        script.chmod(0o755)
+        mock_config.transcribe_command = str(script)
+        audio_marker = b"SECRET_AUDIO_BYTES_12345"
+
+        with pytest.raises(RuntimeError, match="exit 1") as exc_info:
+            await transcribe.transcribe_voice(audio_marker)
+
+        assert "model not found" in str(exc_info.value)
+        assert "SECRET_AUDIO_BYTES_12345" not in str(exc_info.value)
+
+    @pytest.mark.asyncio
+    async def test_command_timeout_raises_and_cleans_up(
+        self, mock_config, tmp_path, monkeypatch
+    ):
+        record_file = tmp_path / "timeout_path.txt"
+        script = tmp_path / "slow.sh"
+        script.write_text(f'#!/bin/sh\nprintf "%s" "$1" > "{record_file}"\nsleep 10\n')
+        script.chmod(0o755)
+        mock_config.transcribe_command = str(script)
+        monkeypatch.setattr(transcribe, "TRANSCRIBE_COMMAND_TIMEOUT", 0.2)
+
+        with pytest.raises(RuntimeError, match="timed out"):
+            await transcribe.transcribe_voice(b"OggS-slow-audio")
+
+        if record_file.exists():
+            from pathlib import Path
+
+            assert not Path(record_file.read_text()).exists()
