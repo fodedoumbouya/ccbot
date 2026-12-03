@@ -133,6 +133,7 @@ from .handlers.message_queue import (
 )
 from .handlers.message_sender import (
     NO_LINK_PREVIEW,
+    ack_message,
     safe_edit,
     safe_reply,
     safe_send,
@@ -547,6 +548,8 @@ async def forward_command_handler(
         await safe_reply(update.message, "❌ No session bound to this topic.")
         return
 
+    await ack_message(update.message)
+
     resumed_wid, was_resumed = await _ensure_window_or_resume(
         update.message, user.id, thread_id, wid
     )
@@ -643,6 +646,8 @@ async def photo_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         )
         return
 
+    await ack_message(update.message)
+
     resumed_wid, was_resumed = await _ensure_window_or_resume(
         update.message, user.id, thread_id, wid
     )
@@ -729,6 +734,8 @@ async def voice_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             "❌ No session bound to this topic. Send a text message first to create one.",
         )
         return
+
+    await ack_message(update.message)
 
     resumed_wid, was_resumed = await _ensure_window_or_resume(
         update.message, user.id, thread_id, wid
@@ -945,6 +952,8 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             "❌ Please use a named topic. Create a new topic to start a session.",
         )
         return
+
+    await ack_message(update.message)
 
     wid = session_manager.get_window_for_thread(user.id, thread_id)
     if wid is None:

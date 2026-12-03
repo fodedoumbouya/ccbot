@@ -97,6 +97,7 @@ ALLOWED_USERS=your_telegram_user_id
 | `CCBOT_SHOW_HIDDEN_DIRS` | `false` | Show hidden (dot) directories in directory browser |
 | `CCBOT_IDLE_TIMEOUT` | `1800` | Seconds of inactivity before stopping an idle tmux window (`0` disables); auto-resumed on next message |
 | `CCBOT_DEFAULT_DIR` | _(none)_ | Default working directory for new unbound topics (skips directory browser when no unbound windows exist) |
+| `CCBOT_ACK_REACTION` | `👀` | Emoji reaction added to accepted user messages (empty string disables) |
 | `CCBOT_TRANSCRIBE_COMMAND` | _(none)_ | Local command for voice transcription (receives OGG path as last arg; overrides OpenAI) |
 | `OPENAI_API_KEY` | _(none)_ | OpenAI API key for voice message transcription |
 | `OPENAI_BASE_URL` | `https://api.openai.com/v1` | OpenAI API base URL (for proxies or compatible APIs) |

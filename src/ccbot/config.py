@@ -124,6 +124,9 @@ class Config:
         # Local command for voice transcription (optional, overrides OpenAI when set)
         self.transcribe_command: str = os.getenv("CCBOT_TRANSCRIBE_COMMAND", "").strip()
 
+        # Emoji reaction placed on accepted user messages (empty string disables)
+        self.ack_reaction: str = os.getenv("CCBOT_ACK_REACTION", "👀").strip()
+
         # Scrub sensitive vars from os.environ so child processes never inherit them.
         # Values are already captured in Config attributes above.
         for var in SENSITIVE_ENV_VARS:
