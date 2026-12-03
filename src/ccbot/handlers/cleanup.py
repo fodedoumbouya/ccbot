@@ -57,6 +57,11 @@ async def clear_topic_state(
     # Discard any held messages waiting on an interactive prompt
     clear_pending_messages(user_id, thread_id)
 
+    # Clear topic existence probe strike counter
+    from .status_polling import clear_topic_probe_state
+
+    clear_topic_probe_state(user_id, thread_id)
+
     # Clear pending thread state from user_data
     if user_data is not None:
         if user_data.get("_pending_thread_id") == thread_id:

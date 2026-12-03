@@ -1,17 +1,22 @@
-"""Terminal status line polling for thread-bound windows.
+"""Terminal status line polling and deleted-topic probing for thread-bound windows.
 
-Provides background polling of terminal status lines for all active users:
+Provides background polling of terminal status lines and topic existence:
   - Detects Claude Code status (working, waiting, etc.)
   - Detects interactive UIs (permission prompts) not triggered via JSONL
   - Updates status messages in Telegram
   - Polls thread_bindings (each topic = one window)
-  - Periodically probes topic existence via unpin_all_forum_topic_messages
-    (silent no-op when no pins); cleans up deleted topics (kills tmux window
-    + unbinds thread)
+  - Periodically probes all bound topics (including suspended ones) via
+    edit_message_reply_markup(chat_id, message_id=thread_id) with no markup;
+    after two consecutive missing results (or one send-side "message thread
+    not found" + one missing probe), cleans up deleted topics (kills tmux
+    window if present, unbinds thread, removes state, deletes transcript)
 
 Key components:
   - STATUS_POLL_INTERVAL: Polling frequency (1 second)
   - TOPIC_CHECK_INTERVAL: Topic existence probe frequency (60 seconds)
+  - TOPIC_MISSING_THRESHOLD: Consecutive missing probes before cleanup (2)
+  - classify_probe_error: Pure classifier for edit_message_reply_markup errors
+  - mark_topic_missing / mark_topic_missing_by_chat: Send-error safety net
   - status_poll_loop: Background polling task
   - update_status_message: Poll and enqueue status updates
 """
@@ -19,6 +24,7 @@ Key components:
 import asyncio
 import logging
 import time
+from typing import Literal
 
 from telegram import Bot
 from telegram.error import BadRequest
@@ -51,6 +57,62 @@ STATUS_POLL_INTERVAL = 1.0  # seconds - faster response (rate limiting at send l
 
 # Topic existence probe interval
 TOPIC_CHECK_INTERVAL = 60.0  # seconds
+
+# Consecutive MISSING results required before cleaning up a deleted topic
+TOPIC_MISSING_THRESHOLD = 2
+
+ProbeResult = Literal["exists", "missing", "unknown"]
+
+# In-memory consecutive MISSING strike counts per (user_id, thread_id)
+_missing_topic_strikes: dict[tuple[int, int], int] = {}
+
+
+def classify_probe_error(message: str | None) -> ProbeResult:
+    """Classify a Telegram BadRequest message from edit_message_reply_markup.
+
+    Case-insensitive substring matching:
+      - contains ``to edit not found`` → ``"missing"``
+      - any other non-empty BadRequest message (e.g. ``can't be edited``,
+        ``not modified``) → ``"exists"``
+      - ``None`` or empty/blank string → ``"unknown"``
+    """
+    if not message or not message.strip():
+        return "unknown"
+    if "to edit not found" in message.lower():
+        return "missing"
+    return "exists"
+
+
+def mark_topic_missing(user_id: int, thread_id: int) -> None:
+    """Record one MISSING strike for a topic (e.g. after 'message thread not found').
+
+    Capped at 1 so a burst of failed sends alone cannot trigger cleanup before
+    the next probe round confirms deletion.
+    """
+    key = (user_id, thread_id)
+    if _missing_topic_strikes.get(key, 0) < 1:
+        _missing_topic_strikes[key] = 1
+        logger.debug(
+            "Marked topic missing from send error (1/%d): user=%d thread=%d",
+            TOPIC_MISSING_THRESHOLD,
+            user_id,
+            thread_id,
+        )
+
+
+def mark_topic_missing_by_chat(chat_id: int, thread_id: int) -> None:
+    """Record a MISSING strike for any bound topic matching (chat_id, thread_id)."""
+    for user_id, tid, _wid in list(session_manager.iter_thread_bindings()):
+        if (
+            tid == thread_id
+            and session_manager.resolve_chat_id(user_id, tid) == chat_id
+        ):
+            mark_topic_missing(user_id, tid)
+
+
+def clear_topic_probe_state(user_id: int, thread_id: int) -> None:
+    """Clear in-memory probe strike counter for a topic."""
+    _missing_topic_strikes.pop((user_id, thread_id), None)
 
 
 async def update_status_message(
@@ -152,39 +214,52 @@ async def update_status_message(
     # If no status line, keep existing status message (don't clear on transient state)
 
 
+async def _cleanup_deleted_topic(
+    bot: Bot, user_id: int, thread_id: int, wid: str
+) -> None:
+    """Clean up a confirmed-deleted topic: kill window, unbind, delete transcript."""
+    # Capture session info before state removal
+    ws = session_manager.window_states.get(wid)
+    session_id = ws.session_id if ws else ""
+    cwd = ws.cwd if ws else ""
+    w = await tmux_manager.find_window_by_id(wid)
+    if w:
+        await tmux_manager.kill_window(w.window_id)
+    session_manager.unbind_thread(user_id, thread_id)
+    session_manager.remove_window_state(wid)
+    await session_manager.remove_session_map_entry(wid)
+    await clear_topic_state(user_id, thread_id, bot)
+    if session_id:
+        session_manager.delete_session_transcript(session_id, cwd)
+    logger.info(
+        "Topic deleted: %s window_id '%s' and unbound thread %d for user %d",
+        "killed" if w else "cleaned up",
+        wid,
+        thread_id,
+        user_id,
+    )
+
+
 async def _probe_topics(bot: Bot) -> None:
-    """Probe bound topics via Telegram API and clean up any deleted ones."""
-    for user_id, thread_id, wid in list(session_manager.iter_thread_bindings()):
+    """Probe all bound topics (including suspended) and clean up deleted ones."""
+    bindings = list(session_manager.iter_thread_bindings())
+    active_keys = {(uid, tid) for uid, tid, _ in bindings}
+    for stale_key in list(_missing_topic_strikes):
+        if stale_key not in active_keys:
+            _missing_topic_strikes.pop(stale_key, None)
+
+    for user_id, thread_id, wid in bindings:
         try:
-            await bot.unpin_all_forum_topic_messages(
+            await bot.edit_message_reply_markup(
                 chat_id=session_manager.resolve_chat_id(user_id, thread_id),
-                message_thread_id=thread_id,
+                message_id=thread_id,
             )
+            result: ProbeResult = "exists"
         except BadRequest as e:
-            if "Topic_id_invalid" in str(e):
-                # Topic deleted — capture session info before state removal
-                ws = session_manager.window_states.get(wid)
-                session_id = ws.session_id if ws else ""
-                cwd = ws.cwd if ws else ""
-                w = await tmux_manager.find_window_by_id(wid)
-                if w:
-                    await tmux_manager.kill_window(w.window_id)
-                session_manager.unbind_thread(user_id, thread_id)
-                session_manager.remove_window_state(wid)
-                await session_manager.remove_session_map_entry(wid)
-                await clear_topic_state(user_id, thread_id, bot)
-                if session_id:
-                    session_manager.delete_session_transcript(session_id, cwd)
-                logger.info(
-                    "Topic deleted: killed window_id '%s' and "
-                    "unbound thread %d for user %d",
-                    wid,
-                    thread_id,
-                    user_id,
-                )
-            else:
+            result = classify_probe_error(str(e))
+            if result == "unknown":
                 logger.debug(
-                    "Topic probe error for %s: %s",
+                    "Topic probe unknown BadRequest for %s: %s",
                     wid,
                     e,
                 )
@@ -194,6 +269,30 @@ async def _probe_topics(bot: Bot) -> None:
                 wid,
                 e,
             )
+            result = "unknown"
+
+        key = (user_id, thread_id)
+        if result == "exists":
+            _missing_topic_strikes.pop(key, None)
+            continue
+        if result == "unknown":
+            continue
+
+        strikes = _missing_topic_strikes.get(key, 0) + 1
+        if strikes < TOPIC_MISSING_THRESHOLD:
+            _missing_topic_strikes[key] = strikes
+            logger.debug(
+                "Topic probe missing (%d/%d) for window_id '%s' (user=%d, thread=%d)",
+                strikes,
+                TOPIC_MISSING_THRESHOLD,
+                wid,
+                user_id,
+                thread_id,
+            )
+            continue
+
+        _missing_topic_strikes.pop(key, None)
+        await _cleanup_deleted_topic(bot, user_id, thread_id, wid)
 
 
 async def status_poll_loop(bot: Bot) -> None:

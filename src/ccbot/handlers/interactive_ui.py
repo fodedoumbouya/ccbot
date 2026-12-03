@@ -39,7 +39,7 @@ from .callback_data import (
     CB_ASK_UP,
 )
 from .message_queue import clear_final_text_for_window, flush_final_text
-from .message_sender import NO_LINK_PREVIEW
+from .message_sender import NO_LINK_PREVIEW, report_thread_not_found
 
 logger = logging.getLogger(__name__)
 
@@ -352,6 +352,7 @@ async def handle_interactive_ui(
             **thread_kwargs,  # type: ignore[arg-type]
         )
     except Exception as e:
+        report_thread_not_found(e, chat_id, thread_id, user_id=user_id)
         logger.error("Failed to send interactive UI: %s", e)
         return False
     if sent:
@@ -439,5 +440,6 @@ async def deliver_pending_messages(
                     **thread_kwargs,  # type: ignore[arg-type]
                 )
             except TelegramError as e:
+                report_thread_not_found(e, chat_id, thread_id, user_id=user_id)
                 logger.warning("Failed to notify user of held delivery error: %s", e)
     return delivered
