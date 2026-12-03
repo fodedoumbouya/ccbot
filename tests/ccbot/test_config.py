@@ -187,3 +187,53 @@ class TestConfigIdleAndDefaultDir:
         monkeypatch.setenv("CCBOT_ACK_REACTION", "   ")
         cfg = Config()
         assert cfg.ack_reaction == ""
+
+    def test_show_status_default(self, monkeypatch):
+        monkeypatch.delenv("CCBOT_SHOW_STATUS", raising=False)
+        cfg = Config()
+        assert cfg.show_status is True
+
+    def test_show_status_false(self, monkeypatch):
+        monkeypatch.setenv("CCBOT_SHOW_STATUS", "false")
+        cfg = Config()
+        assert cfg.show_status is False
+
+    def test_show_status_false_case_insensitive(self, monkeypatch):
+        monkeypatch.setenv("CCBOT_SHOW_STATUS", "FALSE")
+        cfg = Config()
+        assert cfg.show_status is False
+
+    def test_show_thinking_default(self, monkeypatch):
+        monkeypatch.delenv("CCBOT_SHOW_THINKING", raising=False)
+        cfg = Config()
+        assert cfg.show_thinking is True
+
+    def test_show_thinking_false(self, monkeypatch):
+        monkeypatch.setenv("CCBOT_SHOW_THINKING", "false")
+        cfg = Config()
+        assert cfg.show_thinking is False
+
+    def test_show_thinking_false_case_insensitive(self, monkeypatch):
+        monkeypatch.setenv("CCBOT_SHOW_THINKING", "FALSE")
+        cfg = Config()
+        assert cfg.show_thinking is False
+
+    def test_final_only_default(self, monkeypatch):
+        monkeypatch.delenv("CCBOT_FINAL_ONLY", raising=False)
+        cfg = Config()
+        assert cfg.final_only is False
+
+    def test_final_only_true(self, monkeypatch):
+        monkeypatch.setenv("CCBOT_FINAL_ONLY", "true")
+        cfg = Config()
+        assert cfg.final_only is True
+
+    def test_final_only_true_case_insensitive(self, monkeypatch):
+        monkeypatch.setenv("CCBOT_FINAL_ONLY", "TRUE")
+        cfg = Config()
+        assert cfg.final_only is True
+
+    def test_final_only_false(self, monkeypatch):
+        monkeypatch.setenv("CCBOT_FINAL_ONLY", "false")
+        cfg = Config()
+        assert cfg.final_only is False

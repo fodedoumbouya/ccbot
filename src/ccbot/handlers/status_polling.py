@@ -23,6 +23,7 @@ import time
 from telegram import Bot
 from telegram.error import BadRequest
 
+from ..config import config
 from ..session import session_manager
 from ..terminal_parser import is_claude_ready, is_interactive_ui, parse_status_line
 from ..tmux_manager import tmux_manager
@@ -34,7 +35,14 @@ from .interactive_ui import (
     handle_interactive_ui,
     has_pending_messages,
 )
-from .message_queue import enqueue_status_update, get_message_queue
+from .message_queue import (
+    clear_final_text_for_window,
+    enqueue_status_update,
+    flush_final_text,
+    get_buffered_final_text,
+    get_message_queue,
+    is_final_text_expired,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -63,10 +71,12 @@ async def update_status_message(
     """
     ws = session_manager.window_states.get(window_id)
     if ws and ws.suspended:
+        clear_final_text_for_window(window_id)
         return
 
     w = await tmux_manager.find_window_by_id(window_id)
     if not w:
+        clear_final_text_for_window(window_id)
         # Window gone, enqueue clear (unless skipping status)
         if not skip_status:
             await enqueue_status_update(
@@ -112,11 +122,24 @@ async def update_status_message(
     if has_pending_messages(user_id, thread_id) and is_claude_ready(pane_text):
         await deliver_pending_messages(bot, user_id, window_id, thread_id)
 
+    status_line = parse_status_line(pane_text)
+
+    # Final-only mode: flush buffered assistant text once the window is idle
+    # (no status spinner and ready input prompt) or past the 120s safety timeout.
+    if config.final_only:
+        buffered = get_buffered_final_text(user_id, window_id, thread_id)
+        if buffered is not None:
+            is_idle = (
+                status_line is None
+                and is_claude_ready(pane_text)
+                and buffered.stop_reason != "tool_use"
+            )
+            if is_idle or is_final_text_expired(user_id, window_id, thread_id):
+                await flush_final_text(bot, user_id, window_id, thread_id)
+
     # Normal status line check — skip if queue is non-empty
     if skip_status:
         return
-
-    status_line = parse_status_line(pane_text)
 
     if status_line:
         await enqueue_status_update(

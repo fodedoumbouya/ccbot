@@ -125,9 +125,13 @@ from .handlers.interactive_ui import (
     toggle_interactive_expanded,
 )
 from .handlers.message_queue import (
+    buffer_final_text,
+    clear_final_text,
+    clear_final_text_for_window,
     clear_status_msg_info,
     enqueue_content_message,
     enqueue_status_update,
+    flush_final_text,
     get_message_queue,
     shutdown_workers,
 )
@@ -583,6 +587,7 @@ async def forward_command_handler(
         if cc_slash.strip().lower() == "/clear":
             logger.info("Clearing session for window %s after /clear", display)
             session_manager.clear_window_session(wid)
+            clear_final_text_for_window(wid)
 
         # Interactive commands (e.g. /model) render a terminal-based UI
         # with no JSONL tool_use entry.  The status poller already detects
@@ -1375,6 +1380,7 @@ async def _resume_or_unbind(
         )
         if success and created_wid:
             if created_wid != wid:
+                clear_final_text_for_window(wid)
                 session_manager.remove_window_state(wid)
                 await session_manager.remove_session_map_entry(wid)
             return created_wid
@@ -1396,6 +1402,7 @@ async def _resume_or_unbind(
     )
     if thread_id is not None:
         session_manager.unbind_thread(user_id, thread_id)
+    clear_final_text_for_window(wid)
     session_manager.remove_window_state(wid)
     await safe_reply(
         message,
@@ -2171,6 +2178,8 @@ async def handle_new_message(msg: NewMessage, bot: Bot) -> None:
         if msg.tool_name in INTERACTIVE_TOOL_NAMES and msg.content_type == "tool_use":
             # Mark interactive mode BEFORE sleeping so polling skips this window
             set_interactive_mode(user_id, wid, thread_id)
+            # Flush any buffered final-only text (e.g. question or plan text) before UI
+            await flush_final_text(bot, user_id, wid, thread_id)
             # Flush pending messages (e.g. plan content) before sending interactive UI
             queue = get_message_queue(user_id)
             if queue:
@@ -2198,12 +2207,42 @@ async def handle_new_message(msg: NewMessage, bot: Bot) -> None:
         if get_interactive_msg_id(user_id, thread_id):
             await clear_interactive_msg(user_id, bot, thread_id)
 
+        # In final-only mode, a non-interactive tool_use means any previously
+        # buffered assistant text was narration, not the final answer — discard it.
+        # Must run before CCBOT_SHOW_TOOL_CALLS skips the tool_use notification.
+        if config.final_only and msg.content_type == "tool_use":
+            clear_final_text(user_id, wid, thread_id)
+
         # Skip tool call notifications when CCBOT_SHOW_TOOL_CALLS=false
         if not config.show_tool_calls and msg.content_type in (
             "tool_use",
             "tool_result",
         ):
             continue
+
+        # Skip thinking notifications when CCBOT_SHOW_THINKING=false
+        if not config.show_thinking and msg.content_type == "thinking":
+            continue
+
+        # In final-only mode, buffer assistant text until turn ends
+        if (
+            config.final_only
+            and msg.role == "assistant"
+            and msg.content_type == "text"
+            and msg.is_complete
+        ):
+            if msg.stop_reason == "end_turn":
+                clear_final_text(user_id, wid, thread_id)
+            else:
+                buffer_final_text(
+                    user_id,
+                    wid,
+                    thread_id,
+                    msg.text,
+                    session_id=msg.session_id,
+                    stop_reason=msg.stop_reason,
+                )
+                continue
 
         parts = build_response_parts(
             msg.text,

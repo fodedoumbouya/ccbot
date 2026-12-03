@@ -22,10 +22,14 @@ def make_jsonl_entry():
         timestamp: str | None = None,
         session_id: str = "test-session-id",
         cwd: str = "/tmp/test",
+        stop_reason: str | None = None,
     ) -> dict:
+        message: dict = {"content": content}
+        if stop_reason is not None:
+            message["stop_reason"] = stop_reason
         entry: dict = {
             "type": msg_type,
-            "message": {"content": content},
+            "message": message,
             "sessionId": session_id,
             "cwd": cwd,
         }

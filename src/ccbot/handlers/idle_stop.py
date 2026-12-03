@@ -25,7 +25,7 @@ from ..session import session_manager
 from ..terminal_parser import is_interactive_ui, parse_status_line
 from ..tmux_manager import tmux_manager
 from .interactive_ui import clear_interactive_mode
-from .message_queue import clear_status_msg_info
+from .message_queue import clear_final_text_for_window, clear_status_msg_info
 
 logger = logging.getLogger(__name__)
 
@@ -112,6 +112,7 @@ async def check_idle_windows(now: float | None = None) -> list[str]:
         await session_manager.remove_session_map_entry(wid)
 
         # Clear in-memory UI/status tracking silently (no Telegram messages)
+        clear_final_text_for_window(wid)
         for uid, tid, bound_wid in bindings:
             if bound_wid == wid:
                 clear_status_msg_info(uid, tid)
