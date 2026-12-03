@@ -24,13 +24,22 @@ def mock_bot():
 @pytest.fixture
 def _clear_interactive_state():
     """Ensure interactive state is clean before and after each test."""
-    from ccbot.handlers.interactive_ui import _interactive_mode, _interactive_msgs
+    from ccbot.handlers.interactive_ui import (
+        _interactive_expanded,
+        _interactive_mode,
+        _interactive_msgs,
+        _pending_messages,
+    )
 
     _interactive_mode.clear()
     _interactive_msgs.clear()
+    _interactive_expanded.clear()
+    _pending_messages.clear()
     yield
     _interactive_mode.clear()
     _interactive_msgs.clear()
+    _interactive_expanded.clear()
+    _pending_messages.clear()
 
 
 @pytest.mark.usefixtures("_clear_interactive_state")
@@ -139,3 +148,131 @@ class TestStatusPollerSettingsDetection:
             assert keyboard is not None
             # Verify the message text contains model picker content
             assert "Select model" in call_kwargs["text"]
+
+
+@pytest.mark.usefixtures("_clear_interactive_state")
+class TestHeldMessageDelivery:
+    """Verify held messages are delivered in order once the UI clears and Claude is ready."""
+
+    @pytest.mark.asyncio
+    async def test_delivers_held_messages_when_ui_gone_and_pane_ready(
+        self, mock_bot: AsyncMock, chrome: str
+    ):
+        from ccbot.handlers.interactive_ui import (
+            has_pending_messages,
+            hold_pending_message,
+            set_interactive_mode,
+        )
+
+        window_id = "@5"
+        mock_window = MagicMock()
+        mock_window.window_id = window_id
+        set_interactive_mode(1, window_id, 42)
+        hold_pending_message(1, 42, "first msg")
+        hold_pending_message(1, 42, "second msg")
+
+        ready_pane = f"● Ready\n{chrome}"
+
+        with (
+            patch("ccbot.handlers.status_polling.tmux_manager") as mock_tmux_poll,
+            patch("ccbot.handlers.interactive_ui.tmux_manager") as mock_tmux_ui,
+            patch("ccbot.handlers.interactive_ui.session_manager") as mock_sm_ui,
+            patch("ccbot.handlers.status_polling.session_manager") as mock_sm_poll,
+        ):
+            mock_sm_poll.window_states = {}
+            mock_tmux_poll.find_window_by_id = AsyncMock(return_value=mock_window)
+            mock_tmux_poll.capture_pane = AsyncMock(return_value=ready_pane)
+            mock_tmux_ui.capture_pane = AsyncMock(return_value=ready_pane)
+            mock_sm_ui.send_to_window = AsyncMock(return_value=(True, "ok"))
+
+            await update_status_message(
+                mock_bot, user_id=1, window_id=window_id, thread_id=42
+            )
+
+        assert mock_sm_ui.send_to_window.call_args_list == [
+            (("@5", "first msg"), {}),
+            (("@5", "second msg"), {}),
+        ]
+        assert has_pending_messages(1, 42) is False
+
+    @pytest.mark.asyncio
+    async def test_waits_until_pane_ready_after_ui_disappears(
+        self, mock_bot: AsyncMock, chrome: str
+    ):
+        from ccbot.handlers.interactive_ui import (
+            get_pending_messages,
+            has_pending_messages,
+            hold_pending_message,
+            set_interactive_mode,
+        )
+
+        window_id = "@5"
+        mock_window = MagicMock()
+        mock_window.window_id = window_id
+        set_interactive_mode(1, window_id, 42)
+        hold_pending_message(1, 42, "queued text")
+
+        booting_pane = "Loading session...\n"
+        ready_pane = f"● Ready\n{chrome}"
+
+        with (
+            patch("ccbot.handlers.status_polling.tmux_manager") as mock_tmux_poll,
+            patch("ccbot.handlers.interactive_ui.tmux_manager") as mock_tmux_ui,
+            patch("ccbot.handlers.interactive_ui.session_manager") as mock_sm_ui,
+            patch("ccbot.handlers.status_polling.session_manager") as mock_sm_poll,
+        ):
+            mock_sm_poll.window_states = {}
+            mock_tmux_poll.find_window_by_id = AsyncMock(return_value=mock_window)
+            mock_tmux_poll.capture_pane = AsyncMock(return_value=booting_pane)
+            mock_tmux_ui.capture_pane = AsyncMock(return_value=booting_pane)
+            mock_sm_ui.send_to_window = AsyncMock(return_value=(True, "ok"))
+
+            # Tick 1: UI disappeared, but Claude input prompt not yet visible
+            await update_status_message(
+                mock_bot, user_id=1, window_id=window_id, thread_id=42
+            )
+            mock_sm_ui.send_to_window.assert_not_called()
+            assert get_pending_messages(1, 42) == ["queued text"]
+
+            # Tick 2: Claude input prompt is now visible -> delivers held message
+            mock_tmux_poll.capture_pane = AsyncMock(return_value=ready_pane)
+            mock_tmux_ui.capture_pane = AsyncMock(return_value=ready_pane)
+            await update_status_message(
+                mock_bot, user_id=1, window_id=window_id, thread_id=42
+            )
+
+        mock_sm_ui.send_to_window.assert_called_once_with("@5", "queued text")
+        assert has_pending_messages(1, 42) is False
+
+    @pytest.mark.asyncio
+    async def test_does_not_deliver_while_ui_still_open(
+        self, mock_bot: AsyncMock, sample_pane_permission: str
+    ):
+        from ccbot.handlers.interactive_ui import (
+            get_pending_messages,
+            hold_pending_message,
+            set_interactive_mode,
+        )
+
+        window_id = "@5"
+        mock_window = MagicMock()
+        mock_window.window_id = window_id
+        set_interactive_mode(1, window_id, 42)
+        hold_pending_message(1, 42, "held text")
+
+        with (
+            patch("ccbot.handlers.status_polling.tmux_manager") as mock_tmux_poll,
+            patch("ccbot.handlers.interactive_ui.session_manager") as mock_sm_ui,
+            patch("ccbot.handlers.status_polling.session_manager") as mock_sm_poll,
+        ):
+            mock_sm_poll.window_states = {}
+            mock_tmux_poll.find_window_by_id = AsyncMock(return_value=mock_window)
+            mock_tmux_poll.capture_pane = AsyncMock(return_value=sample_pane_permission)
+            mock_sm_ui.send_to_window = AsyncMock(return_value=(True, "ok"))
+
+            await update_status_message(
+                mock_bot, user_id=1, window_id=window_id, thread_id=42
+            )
+
+        mock_sm_ui.send_to_window.assert_not_called()
+        assert get_pending_messages(1, 42) == ["held text"]

@@ -10,11 +10,13 @@ All Claude Code text patterns live here. To support a new UI type or
 a changed Claude Code version, edit UI_PATTERNS / STATUS_SPINNERS.
 
 Key functions: is_interactive_ui(), extract_interactive_content(),
-parse_status_line(), strip_pane_chrome(), extract_bash_output().
+is_claude_ready(), plan_choice(), parse_status_line(), strip_pane_chrome(),
+extract_bash_output().
 """
 
 import re
 from dataclasses import dataclass
+from typing import Literal
 
 
 @dataclass
@@ -203,6 +205,162 @@ def extract_interactive_content(pane_text: str) -> InteractiveUIContent | None:
 def is_interactive_ui(pane_text: str) -> bool:
     """Check if terminal currently shows an interactive UI."""
     return extract_interactive_content(pane_text) is not None
+
+
+# ── Readiness detection & Approve/Deny choice planning ──────────────────
+
+_RE_HIGHLIGHTED_OPTION = re.compile(r"^(\s*)❯(\s+)(\S.*)$")
+_RE_NUMBERED_OPTION = re.compile(r"^\d+\.\s+(.+)$")
+_RE_OPTION_NUMBER_PREFIX = re.compile(r"^\d+\.\s*")
+_RE_UI_FOOTER = re.compile(r"^\s*(?:Enter to |Esc to |Tab to |ctrl-)", re.IGNORECASE)
+_RE_OPT_YES = re.compile(r"^yes(?:\b|$)", re.IGNORECASE)
+_RE_OPT_NO = re.compile(r"^no(?:\b|$)", re.IGNORECASE)
+
+
+def _is_separator_line(line: str, min_len: int = 4) -> bool:
+    """Return True if *line* consists solely of at least *min_len* ``─`` chars."""
+    stripped = line.strip()
+    return len(stripped) >= min_len and all(c == "─" for c in stripped)
+
+
+def is_claude_ready(pane_text: str) -> bool:
+    """Return True if the pane shows Claude Code's ready input box.
+
+    Detects a line starting with ``❯`` sandwiched between two horizontal
+    ``────`` separator lines near the bottom of the pane.  Returns False
+    while an interactive UI is open.
+    """
+    if not pane_text or is_interactive_ui(pane_text):
+        return False
+
+    lines = pane_text.splitlines()
+    while lines and not lines[-1].strip():
+        lines.pop()
+
+    tail = lines[-15:]
+    sep_indices = [i for i, line in enumerate(tail) if _is_separator_line(line)]
+    if len(sep_indices) < 2:
+        return False
+
+    for idx in range(len(sep_indices) - 2, -1, -1):
+        top_sep = sep_indices[idx]
+        bot_sep = sep_indices[idx + 1]
+        if bot_sep - top_sep > 6:
+            continue
+        for line in tail[top_sep + 1 : bot_sep]:
+            if line.lstrip().startswith("❯"):
+                return True
+    return False
+
+
+def _is_option_boundary(line: str) -> bool:
+    """Return True if *line* terminates a contiguous option block."""
+    if not line.strip():
+        return True
+    if _is_separator_line(line):
+        return True
+    return _RE_UI_FOOTER.match(line) is not None
+
+
+def _leading_spaces(line: str) -> int:
+    return len(line) - len(line.lstrip(" "))
+
+
+def plan_choice(pane_text: str, want: Literal["yes", "no"]) -> list[str] | None:
+    """Plan tmux key names to select a Yes/No option in an interactive prompt.
+
+    Parses the contiguous option list around the bottom-most highlighted
+    ``❯ <option>`` line.  Option lines may optionally be prefixed by a number
+    such as ``1.``.
+
+    - ``want="yes"``: navigates to the first option starting with ``Yes``
+      (case-insensitive) and presses ``Enter``.
+    - ``want="no"``: navigates to the first option starting with ``No``
+      (case-insensitive) and presses ``Enter``, or returns ``["Escape"]`` if
+      no ``No`` option is present in a recognized Yes/No prompt.
+
+    Returns ``None`` if the prompt cannot be parsed reliably.
+    """
+    if not pane_text:
+        return None
+
+    lines = pane_text.splitlines()
+
+    # Locate the bottom-most highlighted option line (active prompt cursor)
+    hi_idx: int | None = None
+    hi_match: re.Match[str] | None = None
+    for i in range(len(lines) - 1, -1, -1):
+        m = _RE_HIGHLIGHTED_OPTION.match(lines[i])
+        if m:
+            hi_idx = i
+            hi_match = m
+            break
+
+    if hi_idx is None or hi_match is None:
+        return None
+
+    marker_indent = len(hi_match.group(1))
+    text_col = marker_indent + 1 + len(hi_match.group(2))
+    hi_raw = hi_match.group(3).strip()
+    hi_is_numbered = _RE_NUMBERED_OPTION.match(hi_raw) is not None
+
+    def _collect_direction(indices: range) -> list[str]:
+        collected: list[str] = []
+        for idx in indices:
+            line = lines[idx]
+            if _is_option_boundary(line):
+                break
+            indent = _leading_spaces(line)
+            if indent <= marker_indent:
+                break
+            stripped = line.strip()
+            if hi_is_numbered:
+                if _RE_NUMBERED_OPTION.match(stripped):
+                    collected.append(stripped)
+                elif indent > text_col:
+                    # Wrapped continuation line of a numbered option
+                    continue
+                else:
+                    break
+            else:
+                collected.append(stripped)
+        return collected
+
+    above = list(reversed(_collect_direction(range(hi_idx - 1, -1, -1))))
+    below = _collect_direction(range(hi_idx + 1, len(lines)))
+
+    raw_options = [*above, hi_raw, *below]
+    hi_pos = len(above)
+
+    clean_options = [
+        _RE_OPTION_NUMBER_PREFIX.sub("", opt).strip() for opt in raw_options
+    ]
+
+    yes_idx = next(
+        (i for i, opt in enumerate(clean_options) if _RE_OPT_YES.match(opt)), None
+    )
+    no_idx = next(
+        (i for i, opt in enumerate(clean_options) if _RE_OPT_NO.match(opt)), None
+    )
+
+    if yes_idx is None and no_idx is None:
+        return None
+
+    if want == "yes":
+        if yes_idx is None:
+            return None
+        target = yes_idx
+    else:
+        if no_idx is None:
+            return ["Escape"]
+        target = no_idx
+
+    delta = target - hi_pos
+    if delta > 0:
+        return ["Down"] * delta + ["Enter"]
+    if delta < 0:
+        return ["Up"] * (-delta) + ["Enter"]
+    return ["Enter"]
 
 
 # ── Status line parsing ─────────────────────────────────────────────────

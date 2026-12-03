@@ -18,6 +18,13 @@ from ccbot.handlers.idle_stop import check_idle_windows, should_suspend
 from ccbot.session import SessionManager, WindowState
 from ccbot.tmux_manager import TmuxWindow
 
+_READY_PANE = (
+    "──────────────────────────────────────\n"
+    "❯ \n"
+    "──────────────────────────────────────\n"
+    "  [Opus 4.6] Context: 50%\n"
+)
+
 
 def _make_text_update(text: str, user_id: int = 1, thread_id: int = 42) -> MagicMock:
     """Build a minimal mock Update for text messages in a forum topic."""
@@ -349,7 +356,7 @@ class TestAutoResume:
             mock_tmux.create_window = AsyncMock(
                 return_value=(True, "Created window 'proj' at /proj", "proj", "@9")
             )
-            mock_tmux.capture_pane = AsyncMock(return_value="❯ ")
+            mock_tmux.capture_pane = AsyncMock(return_value=_READY_PANE)
 
             from ccbot.bot import text_handler
 
@@ -407,7 +414,7 @@ class TestAutoResume:
             mock_tmux.create_window = AsyncMock(
                 return_value=(True, "Created window 'proj' at /proj", "proj", "@10")
             )
-            mock_tmux.capture_pane = AsyncMock(return_value="❯ ")
+            mock_tmux.capture_pane = AsyncMock(return_value=_READY_PANE)
 
             from ccbot.bot import text_handler
 
@@ -520,6 +527,7 @@ class TestAutoResume:
             mock_tmux.create_window = AsyncMock(
                 return_value=(True, "Created", "proj", "@12")
             )
+            mock_tmux.capture_pane = AsyncMock(return_value=_READY_PANE)
 
             from ccbot.bot import forward_command_handler
 
@@ -572,6 +580,7 @@ class TestAutoResume:
             mock_tmux.create_window = AsyncMock(
                 return_value=(True, "Created", "proj", "@14")
             )
+            mock_tmux.capture_pane = AsyncMock(return_value=_READY_PANE)
 
             from ccbot.bot import photo_handler
 
@@ -630,6 +639,7 @@ class TestAutoResume:
             mock_tmux.create_window = AsyncMock(
                 return_value=(True, "Created", "proj", "@16")
             )
+            mock_tmux.capture_pane = AsyncMock(return_value=_READY_PANE)
 
             from ccbot.bot import voice_handler
 
@@ -673,6 +683,7 @@ class TestAutoResume:
             mock_tmux.find_window_by_id = AsyncMock(
                 return_value=TmuxWindow("@17", "proj", "/proj")
             )
+            mock_tmux.capture_pane = AsyncMock(return_value=_READY_PANE)
 
             from ccbot.bot import voice_handler
 
@@ -752,6 +763,7 @@ class TestDefaultWorkDir:
                     "@15",
                 )
             )
+            mock_tmux.capture_pane = AsyncMock(return_value=_READY_PANE)
 
             from ccbot.bot import text_handler
 

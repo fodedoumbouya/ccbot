@@ -8,7 +8,7 @@ Constants:
   - CB_DIR_*: Directory browser navigation
   - CB_WIN_*: Window picker (bind existing unbound window)
   - CB_SCREENSHOT_*: Screenshot refresh
-  - CB_ASK_*: Interactive UI navigation (arrows, enter, esc)
+  - CB_ASK_*: Interactive UI navigation (approve, deny, more, arrows, enter, esc)
   - CB_KEYS_PREFIX: Screenshot control keys (kb:<key_id>:<window>)
 """
 
@@ -41,6 +41,9 @@ CB_ASK_ENTER = "aq:enter:"  # aq:enter:<window>
 CB_ASK_SPACE = "aq:spc:"  # aq:spc:<window>
 CB_ASK_TAB = "aq:tab:"  # aq:tab:<window>
 CB_ASK_REFRESH = "aq:ref:"  # aq:ref:<window>
+CB_ASK_APPROVE = "aq:ok:"  # aq:ok:<window>
+CB_ASK_DENY = "aq:no:"  # aq:no:<window>
+CB_ASK_MORE = "aq:more:"  # aq:more:<window>
 
 # Session picker (resume existing session)
 CB_SESSION_SELECT = "rs:sel:"  # rs:sel:<index>

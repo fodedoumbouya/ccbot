@@ -5,8 +5,10 @@ import pytest
 from ccbot.terminal_parser import (
     extract_bash_output,
     extract_interactive_content,
+    is_claude_ready,
     is_interactive_ui,
     parse_status_line,
+    plan_choice,
     strip_pane_chrome,
 )
 
@@ -295,3 +297,146 @@ class TestExtractBashOutput:
         result = extract_bash_output(pane, "echo hi")
         assert result is not None
         assert not result.endswith("\n")
+
+
+# ── is_claude_ready ──────────────────────────────────────────────────────
+
+
+class TestIsClaudeReady:
+    def test_realistic_claude_pane_is_ready(self):
+        pane = (
+            " ╭─── Claude Code v2.1.39 ───────────────────────────────────────╮\n"
+            " │ Welcome back!                                                 │\n"
+            " │ /Users/dev/project                                            │\n"
+            " ╰───────────────────────────────────────────────────────────────╯\n"
+            "\n"
+            "──────────────────────────────────────────────────────────────────\n"
+            '❯ Try "refactor <filepath>"\n'
+            "──────────────────────────────────────────────────────────────────\n"
+            "  [Opus 4.6] Context: 12% · ? for shortcuts\n"
+        )
+        assert is_claude_ready(pane) is True
+
+    def test_idle_prompt_with_trailing_blank_lines(self, chrome: str):
+        pane = f"● Done.\n\n{chrome}\n\n"
+        assert is_claude_ready(pane) is True
+
+    def test_status_line_pane_is_ready(self, sample_pane_status_line: str):
+        assert is_claude_ready(sample_pane_status_line) is True
+
+    @pytest.mark.parametrize(
+        "pane",
+        [
+            pytest.param("", id="empty"),
+            pytest.param("$ exec claude\n", id="shell_starting"),
+            pytest.param("Loading Claude Code...\n", id="loading"),
+            pytest.param("────────────────────\n❯ \n", id="missing_bottom_separator"),
+            pytest.param("❯ \n", id="bare_prompt_no_separators"),
+        ],
+    )
+    def test_not_ready(self, pane: str):
+        assert is_claude_ready(pane) is False
+
+    def test_false_when_trust_folder_open(self):
+        pane = (
+            " Quick safety check: Is this a project you created or one you trust?\n"
+            " ❯ No, exit\n"
+            "   Yes, I trust this folder\n"
+            " Enter to confirm · Esc to cancel\n"
+        )
+        assert is_claude_ready(pane) is False
+
+    def test_false_when_permission_prompt_open(self, sample_pane_permission: str):
+        assert is_claude_ready(sample_pane_permission) is False
+
+
+# ── plan_choice ──────────────────────────────────────────────────────────
+
+
+class TestPlanChoice:
+    def test_trust_folder_dialog(self):
+        pane = (
+            " ❯ No, exit\n"
+            "   Yes, I trust this folder\n"
+            " Enter to confirm · Esc to cancel\n"
+        )
+        assert plan_choice(pane, "yes") == ["Down", "Enter"]
+        assert plan_choice(pane, "no") == ["Enter"]
+
+    def test_trust_folder_full_with_header(self):
+        pane = (
+            " Quick safety check: Is this a project you created or one you trust?\n"
+            " Claude Code'll be able to read, edit, and execute files here.\n"
+            " Security guide\n"
+            " ❯ No, exit\n"
+            "   Yes, I trust this folder\n"
+            " Enter to confirm · Esc to cancel\n"
+        )
+        assert plan_choice(pane, "yes") == ["Down", "Enter"]
+        assert plan_choice(pane, "no") == ["Enter"]
+
+    def test_trust_folder_highlighted_on_yes(self):
+        pane = (
+            "   No, exit\n"
+            " ❯ Yes, I trust this folder\n"
+            " Enter to confirm · Esc to cancel\n"
+        )
+        assert plan_choice(pane, "yes") == ["Enter"]
+        assert plan_choice(pane, "no") == ["Up", "Enter"]
+
+    def test_permission_prompt(self):
+        pane = (
+            " Do you want to proceed?\n"
+            " ❯ 1. Yes\n"
+            "   2. Yes, and don't ask again for this command\n"
+            "   3. No, and tell Claude what to do differently (esc)\n"
+        )
+        assert plan_choice(pane, "yes") == ["Enter"]
+        assert plan_choice(pane, "no") == ["Down", "Down", "Enter"]
+
+    def test_permission_prompt_cursor_on_second_option(self):
+        pane = (
+            " Do you want to proceed?\n"
+            "   1. Yes\n"
+            " ❯ 2. Yes, and don't ask again for this command\n"
+            "   3. No, and tell Claude what to do differently (esc)\n"
+            " Esc to cancel\n"
+        )
+        assert plan_choice(pane, "yes") == ["Up", "Enter"]
+        assert plan_choice(pane, "no") == ["Down", "Enter"]
+
+    def test_bash_approval_prompt(self):
+        pane = (
+            " Bash command\n"
+            "\n"
+            "   pytest -q\n"
+            "   Run test suite\n"
+            "\n"
+            " Do you want to proceed?\n"
+            " ❯ 1. Yes\n"
+            "   2. Yes, and don't ask again for pytest commands\n"
+            "   3. No\n"
+            "\n"
+            " Esc to cancel\n"
+        )
+        assert plan_choice(pane, "yes") == ["Enter"]
+        assert plan_choice(pane, "no") == ["Down", "Down", "Enter"]
+
+    def test_deny_falls_back_to_escape_when_no_option_absent(self):
+        pane = (
+            " Do you want to proceed?\n"
+            " ❯ 1. Yes\n"
+            "   2. Yes, allow all edits during this session\n"
+            " Esc to cancel\n"
+        )
+        assert plan_choice(pane, "yes") == ["Enter"]
+        assert plan_choice(pane, "no") == ["Escape"]
+
+    def test_unparseable_returns_none(self, sample_pane_settings: str):
+        assert plan_choice("", "yes") is None
+        assert plan_choice("", "no") is None
+        assert plan_choice("plain text\nno prompt here\n", "yes") is None
+        assert plan_choice("plain text\nno prompt here\n", "no") is None
+        # Settings picker has no Yes/No options — must not falsely send Escape
+        assert plan_choice(sample_pane_settings, "yes") is None
+        assert plan_choice(sample_pane_settings, "no") is None

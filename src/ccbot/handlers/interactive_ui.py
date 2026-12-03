@@ -7,9 +7,11 @@ Handles interactive terminal UIs displayed by Claude Code:
   - RestoreCheckpoint: Checkpoint restoration selection
 
 Provides:
+  - Approve/Deny quick buttons with collapsible navigation keyboard
   - Keyboard navigation (up/down/left/right/enter/esc)
   - Terminal capture and display
   - Interactive mode tracking per user and thread
+  - Per-topic pending-message holder while an interactive prompt is open
 
 State dicts are keyed by (user_id, thread_id_or_0) for Telegram topic support.
 """
@@ -17,16 +19,19 @@ State dicts are keyed by (user_id, thread_id_or_0) for Telegram topic support.
 import logging
 
 from telegram import Bot, InlineKeyboardButton, InlineKeyboardMarkup
-from telegram.error import BadRequest
+from telegram.error import BadRequest, TelegramError
 
 from ..session import session_manager
 from ..terminal_parser import extract_interactive_content, is_interactive_ui
 from ..tmux_manager import tmux_manager
 from .callback_data import (
+    CB_ASK_APPROVE,
+    CB_ASK_DENY,
     CB_ASK_DOWN,
     CB_ASK_ENTER,
     CB_ASK_ESC,
     CB_ASK_LEFT,
+    CB_ASK_MORE,
     CB_ASK_REFRESH,
     CB_ASK_RIGHT,
     CB_ASK_SPACE,
@@ -40,11 +45,20 @@ logger = logging.getLogger(__name__)
 # Tool names that trigger interactive UI via JSONL (terminal capture + inline keyboard)
 INTERACTIVE_TOOL_NAMES = frozenset({"AskUserQuestion", "ExitPlanMode"})
 
+# UI pattern names that get simple Approve / Deny buttons with collapsible navigation
+APPROVE_DENY_UI_NAMES = frozenset({"TrustFolder", "PermissionPrompt", "BashApproval"})
+
 # Track interactive UI message IDs: (user_id, thread_id_or_0) -> message_id
 _interactive_msgs: dict[tuple[int, int], int] = {}
 
 # Track interactive mode: (user_id, thread_id_or_0) -> window_id
 _interactive_mode: dict[tuple[int, int], str] = {}
+
+# Track whether "More" navigation rows are expanded: (user_id, thread_id_or_0) -> bool
+_interactive_expanded: dict[tuple[int, int], bool] = {}
+
+# Per-topic held messages while an interactive prompt is open: (user_id, thread_id_or_0) -> texts
+_pending_messages: dict[tuple[int, int], list[str]] = {}
 
 
 def get_interactive_window(user_id: int, thread_id: int | None = None) -> str | None:
@@ -70,7 +84,9 @@ def set_interactive_mode(
 def clear_interactive_mode(user_id: int, thread_id: int | None = None) -> None:
     """Clear interactive mode for a user (without deleting message)."""
     logger.debug("Clear interactive mode: user=%d, thread=%s", user_id, thread_id)
-    _interactive_mode.pop((user_id, thread_id or 0), None)
+    ikey = (user_id, thread_id or 0)
+    _interactive_mode.pop(ikey, None)
+    _interactive_expanded.pop(ikey, None)
 
 
 def get_interactive_msg_id(user_id: int, thread_id: int | None = None) -> int | None:
@@ -78,19 +94,112 @@ def get_interactive_msg_id(user_id: int, thread_id: int | None = None) -> int | 
     return _interactive_msgs.get((user_id, thread_id or 0))
 
 
+def is_interactive_expanded(user_id: int, thread_id: int | None = None) -> bool:
+    """Return whether the 'More' navigation rows are expanded for a topic."""
+    return _interactive_expanded.get((user_id, thread_id or 0), False)
+
+
+def toggle_interactive_expanded(user_id: int, thread_id: int | None = None) -> bool:
+    """Toggle the 'More' navigation rows for a topic and return the new state."""
+    ikey = (user_id, thread_id or 0)
+    new_state = not _interactive_expanded.get(ikey, False)
+    if new_state:
+        _interactive_expanded[ikey] = True
+    else:
+        _interactive_expanded.pop(ikey, None)
+    return new_state
+
+
+def hold_pending_message(user_id: int, thread_id: int | None, text: str) -> bool:
+    """Append *text* to the topic's pending-message holder.
+
+    Returns True if this is the first held message for this topic (so the
+    caller can notify the user once), False if messages were already held.
+    """
+    ikey = (user_id, thread_id or 0)
+    bucket = _pending_messages.get(ikey)
+    if not bucket:
+        _pending_messages[ikey] = [text]
+        return True
+    bucket.append(text)
+    return False
+
+
+def has_pending_messages(user_id: int, thread_id: int | None = None) -> bool:
+    """Return True if the topic has any held messages waiting to be sent."""
+    return bool(_pending_messages.get((user_id, thread_id or 0)))
+
+
+def get_pending_messages(user_id: int, thread_id: int | None = None) -> list[str]:
+    """Return a copy of the held messages for a topic in FIFO order."""
+    return list(_pending_messages.get((user_id, thread_id or 0), ()))
+
+
+def pop_pending_messages(user_id: int, thread_id: int | None = None) -> list[str]:
+    """Pop and return all held messages for a topic in FIFO order."""
+    return _pending_messages.pop((user_id, thread_id or 0), [])
+
+
+def requeue_pending_messages_front(
+    user_id: int, thread_id: int | None, texts: list[str]
+) -> None:
+    """Prepend *texts* ahead of any messages currently held for a topic."""
+    if not texts:
+        return
+    ikey = (user_id, thread_id or 0)
+    existing = _pending_messages.get(ikey, [])
+    _pending_messages[ikey] = [*texts, *existing]
+
+
+def clear_pending_messages(user_id: int, thread_id: int | None = None) -> None:
+    """Discard any held messages for a topic."""
+    _pending_messages.pop((user_id, thread_id or 0), None)
+
+
 def _build_interactive_keyboard(
     window_id: str,
     ui_name: str = "",
+    *,
+    expanded: bool = False,
 ) -> InlineKeyboardMarkup:
     """Build keyboard for interactive UI navigation.
 
-    ``ui_name`` controls the layout: ``RestoreCheckpoint`` omits ←/→ keys
-    since only vertical selection is needed.
+    ``ui_name`` controls the layout:
+      - ``TrustFolder``, ``PermissionPrompt``, ``BashApproval`` get top-row
+        ``✅ Approve`` / ``❌ Deny`` buttons and a ``⋯ More`` toggle that
+        collapses/expands the full navigation keyboard below them.
+      - ``RestoreCheckpoint`` omits ←/→ keys since only vertical selection is
+        needed.
     """
+    rows: list[list[InlineKeyboardButton]] = []
+
+    if ui_name in APPROVE_DENY_UI_NAMES:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    "✅ Approve",
+                    callback_data=f"{CB_ASK_APPROVE}{window_id}"[:64],
+                ),
+                InlineKeyboardButton(
+                    "❌ Deny",
+                    callback_data=f"{CB_ASK_DENY}{window_id}"[:64],
+                ),
+            ]
+        )
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    "⋯ Less" if expanded else "⋯ More",
+                    callback_data=f"{CB_ASK_MORE}{window_id}"[:64],
+                ),
+            ]
+        )
+        if not expanded:
+            return InlineKeyboardMarkup(rows)
+
     vertical_only = ui_name == "RestoreCheckpoint"
 
-    rows: list[list[InlineKeyboardButton]] = []
-    # Row 1: directional keys
+    # Navigation row 1: directional keys
     rows.append(
         [
             InlineKeyboardButton(
@@ -124,7 +233,7 @@ def _build_interactive_keyboard(
                 ),
             ]
         )
-    # Row 2: action keys
+    # Navigation row 2: action keys
     rows.append(
         [
             InlineKeyboardButton(
@@ -180,7 +289,11 @@ async def handle_interactive_ui(
         return False
 
     # Build message with navigation keyboard
-    keyboard = _build_interactive_keyboard(window_id, ui_name=content.name)
+    keyboard = _build_interactive_keyboard(
+        window_id,
+        ui_name=content.name,
+        expanded=_interactive_expanded.get(ikey, False),
+    )
 
     # Send as plain text (no markdown conversion)
     text = content.content
@@ -259,6 +372,7 @@ async def clear_interactive_msg(
     ikey = (user_id, thread_id or 0)
     msg_id = _interactive_msgs.pop(ikey, None)
     _interactive_mode.pop(ikey, None)
+    _interactive_expanded.pop(ikey, None)
     logger.debug(
         "Clear interactive msg: user=%d, thread=%s, msg_id=%s",
         user_id,
@@ -271,3 +385,54 @@ async def clear_interactive_msg(
             await bot.delete_message(chat_id=chat_id, message_id=msg_id)
         except Exception:
             pass  # Message may already be deleted or too old
+
+
+async def deliver_pending_messages(
+    bot: Bot,
+    user_id: int,
+    window_id: str,
+    thread_id: int | None = None,
+) -> int:
+    """Deliver held messages for a topic in FIFO order.
+
+    Returns the number of messages successfully delivered.  If a new
+    interactive UI appears between messages, any remaining messages are
+    placed back at the front of the holder and the UI is shown.
+    """
+    held = pop_pending_messages(user_id, thread_id)
+    if not held:
+        return 0
+
+    delivered = 0
+    for idx, pending_text in enumerate(held):
+        if idx > 0:
+            pane_now = await tmux_manager.capture_pane(window_id)
+            if pane_now and is_interactive_ui(pane_now):
+                requeue_pending_messages_front(user_id, thread_id, held[idx:])
+                await handle_interactive_ui(bot, user_id, window_id, thread_id)
+                break
+        ok, err = await session_manager.send_to_window(window_id, pending_text)
+        if ok:
+            delivered += 1
+            if pending_text.strip().lower() == "/clear":
+                session_manager.clear_window_session(window_id)
+        else:
+            logger.warning(
+                "Failed to deliver held message to window %s: %s",
+                window_id,
+                err,
+            )
+            chat_id = session_manager.resolve_chat_id(user_id, thread_id)
+            thread_kwargs: dict[str, int] = {}
+            if thread_id is not None:
+                thread_kwargs["message_thread_id"] = thread_id
+            try:
+                await bot.send_message(
+                    chat_id=chat_id,
+                    text=f"❌ Failed to send held message: {err}",
+                    link_preview_options=NO_LINK_PREVIEW,
+                    **thread_kwargs,  # type: ignore[arg-type]
+                )
+            except TelegramError as e:
+                logger.warning("Failed to notify user of held delivery error: %s", e)
+    return delivered

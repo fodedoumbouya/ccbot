@@ -4,19 +4,28 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from ccbot.handlers.interactive_ui import (
-    _build_interactive_keyboard,
-    handle_interactive_ui,
-)
 from ccbot.handlers.callback_data import (
+    CB_ASK_APPROVE,
+    CB_ASK_DENY,
     CB_ASK_DOWN,
     CB_ASK_ENTER,
     CB_ASK_ESC,
     CB_ASK_LEFT,
+    CB_ASK_MORE,
     CB_ASK_RIGHT,
     CB_ASK_SPACE,
     CB_ASK_TAB,
     CB_ASK_UP,
+)
+from ccbot.handlers.interactive_ui import (
+    _build_interactive_keyboard,
+    clear_pending_messages,
+    get_pending_messages,
+    handle_interactive_ui,
+    has_pending_messages,
+    hold_pending_message,
+    pop_pending_messages,
+    requeue_pending_messages_front,
 )
 
 
@@ -32,13 +41,22 @@ def mock_bot():
 @pytest.fixture
 def _clear_interactive_state():
     """Ensure interactive state is clean before and after each test."""
-    from ccbot.handlers.interactive_ui import _interactive_mode, _interactive_msgs
+    from ccbot.handlers.interactive_ui import (
+        _interactive_expanded,
+        _interactive_mode,
+        _interactive_msgs,
+        _pending_messages,
+    )
 
     _interactive_mode.clear()
     _interactive_msgs.clear()
+    _interactive_expanded.clear()
+    _pending_messages.clear()
     yield
     _interactive_mode.clear()
     _interactive_msgs.clear()
+    _interactive_expanded.clear()
+    _pending_messages.clear()
 
 
 @pytest.mark.usefixtures("_clear_interactive_state")
@@ -109,3 +127,60 @@ class TestKeyboardLayoutForSettings:
         assert any(CB_ASK_RIGHT in d for d in all_cb_data if d)
         assert any(CB_ASK_ESC in d for d in all_cb_data if d)
         assert any(CB_ASK_ENTER in d for d in all_cb_data if d)
+        assert not any(CB_ASK_APPROVE in d for d in all_cb_data if d)
+        assert not any(CB_ASK_DENY in d for d in all_cb_data if d)
+        assert not any(CB_ASK_MORE in d for d in all_cb_data if d)
+
+
+class TestApproveDenyKeyboard:
+    @pytest.mark.parametrize(
+        "ui_name", ["TrustFolder", "PermissionPrompt", "BashApproval"]
+    )
+    def test_collapsed_layout_has_approve_deny_and_more(self, ui_name: str):
+        kb = _build_interactive_keyboard("@12", ui_name=ui_name, expanded=False)
+        rows = kb.inline_keyboard
+        assert len(rows) == 2
+        assert [b.text for b in rows[0]] == ["✅ Approve", "❌ Deny"]
+        assert rows[0][0].callback_data == f"{CB_ASK_APPROVE}@12"
+        assert rows[0][1].callback_data == f"{CB_ASK_DENY}@12"
+        assert [b.text for b in rows[1]] == ["⋯ More"]
+        assert rows[1][0].callback_data == f"{CB_ASK_MORE}@12"
+        for row in rows:
+            for btn in row:
+                assert btn.callback_data is not None
+                assert len(btn.callback_data.encode("utf-8")) <= 64
+
+    @pytest.mark.parametrize(
+        "ui_name", ["TrustFolder", "PermissionPrompt", "BashApproval"]
+    )
+    def test_expanded_layout_reveals_navigation_rows(self, ui_name: str):
+        kb = _build_interactive_keyboard("@12", ui_name=ui_name, expanded=True)
+        rows = kb.inline_keyboard
+        assert len(rows) == 5
+        assert [b.text for b in rows[0]] == ["✅ Approve", "❌ Deny"]
+        assert rows[1][0].callback_data == f"{CB_ASK_MORE}@12"
+        all_cb = [b.callback_data for row in rows for b in row if b.callback_data]
+        assert any(CB_ASK_UP in d for d in all_cb)
+        assert any(CB_ASK_DOWN in d for d in all_cb)
+        assert any(CB_ASK_ENTER in d for d in all_cb)
+        assert any(CB_ASK_ESC in d for d in all_cb)
+
+
+@pytest.mark.usefixtures("_clear_interactive_state")
+class TestPendingMessageHolder:
+    def test_hold_pop_requeue_and_clear(self):
+        assert has_pending_messages(1, 42) is False
+        assert hold_pending_message(1, 42, "first") is True
+        assert hold_pending_message(1, 42, "second") is False
+        assert has_pending_messages(1, 42) is True
+        assert get_pending_messages(1, 42) == ["first", "second"]
+
+        assert pop_pending_messages(1, 42) == ["first", "second"]
+        assert has_pending_messages(1, 42) is False
+
+        hold_pending_message(1, 42, "third")
+        requeue_pending_messages_front(1, 42, ["first", "second"])
+        assert get_pending_messages(1, 42) == ["first", "second", "third"]
+
+        clear_pending_messages(1, 42)
+        assert has_pending_messages(1, 42) is False

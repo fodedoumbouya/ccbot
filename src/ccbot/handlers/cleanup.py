@@ -11,7 +11,7 @@ from typing import Any
 
 from telegram import Bot
 
-from .interactive_ui import clear_interactive_msg
+from .interactive_ui import clear_interactive_msg, clear_pending_messages
 from .message_queue import clear_status_msg_info, clear_tool_msg_ids_for_topic
 
 
@@ -31,6 +31,7 @@ async def clear_topic_state(
       - _status_msg_info (status message tracking)
       - _tool_msg_ids (tool_use → message_id mapping)
       - _interactive_msgs and _interactive_mode (interactive UI state)
+      - _pending_messages (messages held while an interactive prompt was open)
       - user_data pending state (_pending_thread_id, _pending_thread_text)
     """
     # Clear status message tracking
@@ -41,6 +42,9 @@ async def clear_topic_state(
 
     # Clear interactive UI state (also deletes message from chat)
     await clear_interactive_msg(user_id, bot, thread_id)
+
+    # Discard any held messages waiting on an interactive prompt
+    clear_pending_messages(user_id, thread_id)
 
     # Clear pending thread state from user_data
     if user_data is not None:
