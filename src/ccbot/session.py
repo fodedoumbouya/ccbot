@@ -35,7 +35,7 @@ from typing import Any
 import aiofiles
 
 from .config import config
-from .tmux_manager import tmux_manager
+from .tmux_manager import is_shell_command, tmux_manager
 from .transcript_parser import TranscriptParser
 from .utils import atomic_write_json
 
@@ -1046,10 +1046,21 @@ class SessionManager:
         window = await tmux_manager.find_window_by_id(window_id)
         if not window:
             return False, "Window not found (may have been closed)"
+        if is_shell_command(window.pane_current_command):
+            logger.warning(
+                "Refusing to send to window %s (%s): pane is running shell '%s'",
+                window_id,
+                display,
+                window.pane_current_command,
+            )
+            return False, "Claude is not running in this window"
         success = await tmux_manager.send_keys(window.window_id, text)
         if success:
             self.record_window_activity(window_id)
             return True, f"Sent to {display}"
+        refreshed = await tmux_manager.find_window_by_id(window_id)
+        if refreshed and is_shell_command(refreshed.pane_current_command):
+            return False, "Claude is not running in this window"
         return False, "Failed to send keys"
 
     # --- Message history ---

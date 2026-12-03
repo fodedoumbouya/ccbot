@@ -82,6 +82,18 @@ UI_PATTERNS: list[UIPattern] = [
         bottom=(re.compile(r"^\s*Esc to cancel"),),
     ),
     UIPattern(
+        name="TrustFolder",
+        top=(
+            re.compile(r"Is this a project you created or one you trust"),
+            re.compile(r"Yes, I trust this folder"),
+        ),
+        bottom=(
+            re.compile(r"Enter to confirm"),
+            re.compile(r"Esc to (cancel|exit)"),
+        ),
+        min_gap=1,
+    ),
+    UIPattern(
         # Permission menu with numbered choices (no "Esc to cancel" line)
         name="PermissionPrompt",
         top=(re.compile(r"^\s*❯\s*1\.\s*Yes"),),
