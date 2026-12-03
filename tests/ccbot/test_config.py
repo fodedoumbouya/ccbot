@@ -237,3 +237,23 @@ class TestConfigIdleAndDefaultDir:
         monkeypatch.setenv("CCBOT_FINAL_ONLY", "false")
         cfg = Config()
         assert cfg.final_only is False
+
+    def test_delete_transcripts_default(self, monkeypatch):
+        monkeypatch.delenv("CCBOT_DELETE_TRANSCRIPTS", raising=False)
+        cfg = Config()
+        assert cfg.delete_transcripts is True
+
+    def test_delete_transcripts_false(self, monkeypatch):
+        monkeypatch.setenv("CCBOT_DELETE_TRANSCRIPTS", "false")
+        cfg = Config()
+        assert cfg.delete_transcripts is False
+
+    def test_delete_transcripts_false_case_insensitive(self, monkeypatch):
+        monkeypatch.setenv("CCBOT_DELETE_TRANSCRIPTS", "FALSE")
+        cfg = Config()
+        assert cfg.delete_transcripts is False
+
+    def test_delete_transcripts_true(self, monkeypatch):
+        monkeypatch.setenv("CCBOT_DELETE_TRANSCRIPTS", "true")
+        cfg = Config()
+        assert cfg.delete_transcripts is True

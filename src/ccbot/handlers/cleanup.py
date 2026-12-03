@@ -17,6 +17,7 @@ from .message_queue import (
     clear_status_msg_info,
     clear_tool_msg_ids_for_topic,
 )
+from .message_sender import discard_ack_reactions
 
 
 async def clear_topic_state(
@@ -46,6 +47,9 @@ async def clear_topic_state(
 
     # Clear buffered final-only text
     clear_final_text_for_topic(user_id, thread_id)
+
+    # Clear ack reaction tracking without API calls
+    discard_ack_reactions(user_id, thread_id)
 
     # Clear interactive UI state (also deletes message from chat)
     await clear_interactive_msg(user_id, bot, thread_id)

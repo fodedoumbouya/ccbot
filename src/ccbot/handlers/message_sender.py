@@ -12,6 +12,8 @@ Functions:
   - safe_edit: Edit message with formatting, fallback to plain text
   - safe_send: Send message with formatting, fallback to plain text
   - ack_message: Best-effort emoji reaction on accepted user messages
+  - clear_ack_reactions: Remove ack reactions for a topic after answer delivery
+  - discard_ack_reactions: Drop tracked ack message IDs without API calls
 
 Rate limiting is handled globally by AIORateLimiter on the Application.
 RetryAfter exceptions are re-raised so callers (queue worker) can handle them.
@@ -206,6 +208,35 @@ async def safe_send(
             logger.error(f"Failed to send message to {chat_id}: {e}")
 
 
+# Per-topic acknowledged user message IDs: (user_id, thread_id_or_0) -> [message_id, ...]
+_acked_msg_ids: dict[tuple[int, int], list[int]] = {}
+
+
+def _normalize_thread_id(thread_id: int | None) -> int:
+    """Normalize Telegram thread_id (None or General topic 1 -> 0)."""
+    if not isinstance(thread_id, int) or isinstance(thread_id, bool) or thread_id == 1:
+        return 0
+    return thread_id
+
+
+def _record_acked_message(message: Message) -> None:
+    """Record a successfully acked message ID under its (user_id, thread_id) topic."""
+    from_user = getattr(message, "from_user", None)
+    user_id = getattr(from_user, "id", None)
+    message_id = getattr(message, "message_id", None)
+    if (
+        not isinstance(user_id, int)
+        or isinstance(user_id, bool)
+        or not isinstance(message_id, int)
+        or isinstance(message_id, bool)
+    ):
+        return
+    tid = _normalize_thread_id(getattr(message, "message_thread_id", None))
+    ids = _acked_msg_ids.setdefault((user_id, tid), [])
+    if message_id not in ids:
+        ids.append(message_id)
+
+
 async def ack_message(message: Message) -> None:
     """React to an incoming user message with the configured emoji (best-effort)."""
     emoji = config.ack_reaction
@@ -215,3 +246,38 @@ async def ack_message(message: Message) -> None:
         await message.set_reaction(ReactionTypeEmoji(emoji))
     except Exception as e:  # noqa: BLE001
         logger.debug("Failed to set ack reaction %r: %s", emoji, e)
+        return
+    _record_acked_message(message)
+
+
+async def clear_ack_reactions(
+    bot: Bot,
+    chat_id: int,
+    user_id: int,
+    thread_id: int | None = None,
+) -> None:
+    """Remove ack reactions from all recorded messages for a topic (best-effort)."""
+    tid = _normalize_thread_id(thread_id)
+    msg_ids = _acked_msg_ids.pop((user_id, tid), None)
+    if not msg_ids:
+        return
+    for msg_id in msg_ids:
+        try:
+            await bot.set_message_reaction(
+                chat_id=chat_id,
+                message_id=msg_id,
+                reaction=[],
+            )
+        except Exception as e:  # noqa: BLE001
+            logger.debug(
+                "Failed to clear ack reaction on msg %d (chat=%d): %s",
+                msg_id,
+                chat_id,
+                e,
+            )
+
+
+def discard_ack_reactions(user_id: int, thread_id: int | None = None) -> None:
+    """Discard tracked ack message IDs for a topic without Telegram API calls."""
+    tid = _normalize_thread_id(thread_id)
+    _acked_msg_ids.pop((user_id, tid), None)
