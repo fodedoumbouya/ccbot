@@ -257,3 +257,23 @@ class TestConfigIdleAndDefaultDir:
         monkeypatch.setenv("CCBOT_DELETE_TRANSCRIPTS", "true")
         cfg = Config()
         assert cfg.delete_transcripts is True
+
+    def test_quiet_notices_default(self, monkeypatch):
+        monkeypatch.delenv("CCBOT_QUIET_NOTICES", raising=False)
+        cfg = Config()
+        assert cfg.quiet_notices is False
+
+    def test_quiet_notices_true(self, monkeypatch):
+        monkeypatch.setenv("CCBOT_QUIET_NOTICES", "true")
+        cfg = Config()
+        assert cfg.quiet_notices is True
+
+    def test_quiet_notices_true_case_insensitive(self, monkeypatch):
+        monkeypatch.setenv("CCBOT_QUIET_NOTICES", "TRUE")
+        cfg = Config()
+        assert cfg.quiet_notices is True
+
+    def test_quiet_notices_false(self, monkeypatch):
+        monkeypatch.setenv("CCBOT_QUIET_NOTICES", "false")
+        cfg = Config()
+        assert cfg.quiet_notices is False

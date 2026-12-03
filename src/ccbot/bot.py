@@ -1022,10 +1022,11 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             if not success:
                 await safe_reply(update.message, f"❌ {message}")
                 return
-            await safe_reply(
-                update.message,
-                f"✅ {message}\n\nCreated. Send messages here.",
-            )
+            if not config.quiet_notices:
+                await safe_reply(
+                    update.message,
+                    f"✅ {message}\n\nCreated. Send messages here.",
+                )
             send_ok, was_held, send_msg = await _deliver_or_hold(
                 context.bot,
                 user.id,
@@ -1144,7 +1145,7 @@ async def _hold_and_notify(
     *,
     reply_message: Message | None = None,
     show_ui: bool = True,
-    notice: str = _HOLD_NOTICE,
+    notice: str | None = _HOLD_NOTICE,
 ) -> None:
     """Hold *text* for later delivery, ensure the interactive UI is shown, and notify once."""
     is_first = hold_pending_message(user_id, thread_id, text)
@@ -1153,7 +1154,7 @@ async def _hold_and_notify(
             await handle_interactive_ui(bot, user_id, window_id, thread_id)
         except (TelegramError, OSError) as e:
             logger.warning("Failed to display interactive UI while holding text: %s", e)
-    if is_first:
+    if is_first and notice:
         try:
             if reply_message is not None:
                 await safe_reply(reply_message, notice)
@@ -1220,7 +1221,7 @@ async def _deliver_or_hold(
                 text,
                 reply_message=reply_message,
                 show_ui=False,
-                notice=_STARTUP_HOLD_NOTICE,
+                notice=None if config.quiet_notices else _STARTUP_HOLD_NOTICE,
             )
             return True, True, "held"
     else:
@@ -1372,10 +1373,11 @@ async def _resume_or_unbind(
             thread_id,
             ws.suspended,
         )
-        try:
-            await safe_reply(message, "▶️ Resuming session…")
-        except Exception as e:  # noqa: BLE001
-            logger.warning("Failed to send resuming notice, continuing: %s", e)
+        if not config.quiet_notices:
+            try:
+                await safe_reply(message, "▶️ Resuming session…")
+            except Exception as e:  # noqa: BLE001
+                logger.warning("Failed to send resuming notice, continuing: %s", e)
 
         resume_name = ws.window_name or None
         success, err_msg, _created_wname, created_wid = await _create_and_bind_session(
@@ -1478,11 +1480,17 @@ async def _create_and_bind_window(
     )
     if success:
         if pending_thread_id is not None:
-            status = "Resumed" if resume_session_id else "Created"
-            await safe_edit(
-                query,
-                f"✅ {message}\n\n{status}. Send messages here.",
-            )
+            if config.quiet_notices:
+                try:
+                    await query.delete_message()
+                except Exception as e:  # noqa: BLE001
+                    logger.debug("Failed to delete picker message: %s", e)
+            else:
+                status = "Resumed" if resume_session_id else "Created"
+                await safe_edit(
+                    query,
+                    f"✅ {message}\n\n{status}. Send messages here.",
+                )
             await query.answer("Created")
 
             # Send pending text if any (wait for Claude to be ready or hold on prompt)
@@ -1523,7 +1531,13 @@ async def _create_and_bind_window(
                 context.user_data.pop("_pending_thread_id", None)
             return
         # Should not happen in topic-only mode, but handle gracefully
-        await safe_edit(query, f"✅ {message}")
+        if config.quiet_notices:
+            try:
+                await query.delete_message()
+            except Exception as e:  # noqa: BLE001
+                logger.debug("Failed to delete picker message: %s", e)
+        else:
+            await safe_edit(query, f"✅ {message}")
     else:
         await safe_edit(query, f"❌ {message}")
         if pending_thread_id is not None and context.user_data is not None:

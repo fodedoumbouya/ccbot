@@ -108,6 +108,9 @@ class Config:
         # When True, intermediate assistant narration is buffered/suppressed
         self.final_only = os.getenv("CCBOT_FINAL_ONLY", "false").lower() == "true"
 
+        # Hide session bookkeeping notices (window created/resumed, resuming, startup hold)
+        self.quiet_notices = os.getenv("CCBOT_QUIET_NOTICES", "false").lower() == "true"
+
         # Show hidden (dot) directories in directory browser
         self.show_hidden_dirs = (
             os.getenv("CCBOT_SHOW_HIDDEN_DIRS", "").lower() == "true"
