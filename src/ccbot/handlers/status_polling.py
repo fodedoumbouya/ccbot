@@ -316,6 +316,13 @@ async def status_poll_loop(bot: Bot) -> None:
                     # Clean up stale bindings (window no longer exists)
                     w = await tmux_manager.find_window_by_id(wid)
                     if not w:
+                        # Re-check current binding after awaiting: another task may have
+                        # auto-resumed this topic and rebound the thread to a new window.
+                        if (
+                            session_manager.get_window_for_thread(user_id, thread_id)
+                            != wid
+                        ):
+                            continue
                         if ws and ws.session_id and ws.cwd:
                             # Window died externally, keep binding so next message auto-resumes
                             session_manager.suspend_window(wid)

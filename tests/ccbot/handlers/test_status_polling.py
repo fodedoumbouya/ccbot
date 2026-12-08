@@ -7,6 +7,7 @@ Covers:
     suspended topic cleanup, transcript deletion, send-error safety net)
 """
 
+import asyncio
 import logging
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -19,6 +20,7 @@ from ccbot.handlers.status_polling import (
     _missing_topic_strikes,
     _probe_topics,
     classify_probe_error,
+    status_poll_loop,
     update_status_message,
 )
 from ccbot.session import SessionManager
@@ -748,3 +750,91 @@ class TestSendThreadNotFoundSafetyNet:
 
         assert msg.reply_text.await_count == 1
         assert _missing_topic_strikes == {(1, 65): 1}
+
+
+class TestStaleBindingCleanupRace:
+    """Verify status_poll_loop re-checks bindings before stale cleanup."""
+
+    @pytest.mark.asyncio
+    async def test_rebound_thread_is_not_unbound_as_stale(
+        self, mock_bot: AsyncMock, probe_sm: SessionManager
+    ) -> None:
+        """Thread rebound during find_window_by_id await must not be unbound."""
+        probe_sm.bind_thread(1, 201, "@42", window_name="proj")
+
+        async def _rebind_and_return_none(_wid: str) -> None:
+            probe_sm.bind_thread(1, 201, "@45", window_name="proj")
+
+        with (
+            patch("ccbot.handlers.status_polling.session_manager", probe_sm),
+            patch("ccbot.handlers.status_polling.tmux_manager") as mock_tmux,
+            patch(
+                "ccbot.handlers.status_polling._probe_topics",
+                new_callable=AsyncMock,
+            ),
+            patch(
+                "ccbot.handlers.status_polling.clear_topic_state",
+                new_callable=AsyncMock,
+            ) as mock_clear,
+            patch(
+                "ccbot.handlers.status_polling.asyncio.sleep",
+                new_callable=AsyncMock,
+                side_effect=asyncio.CancelledError,
+            ),
+            patch.object(
+                probe_sm, "unbind_thread", wraps=probe_sm.unbind_thread
+            ) as mock_unbind,
+            patch.object(
+                probe_sm, "remove_window_state", wraps=probe_sm.remove_window_state
+            ) as mock_remove_state,
+        ):
+            mock_tmux.find_window_by_id = AsyncMock(side_effect=_rebind_and_return_none)
+
+            with pytest.raises(asyncio.CancelledError):
+                await status_poll_loop(mock_bot)
+
+        assert probe_sm.get_window_for_thread(1, 201) == "@45"
+        mock_unbind.assert_not_called()
+        mock_remove_state.assert_not_called()
+        mock_clear.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_genuinely_stale_binding_is_cleaned_up(
+        self, mock_bot: AsyncMock, probe_sm: SessionManager
+    ) -> None:
+        """Binding still pointing to a missing non-resumable window is cleaned up."""
+        probe_sm.bind_thread(1, 201, "@42", window_name="proj")
+
+        with (
+            patch("ccbot.handlers.status_polling.session_manager", probe_sm),
+            patch("ccbot.handlers.status_polling.tmux_manager") as mock_tmux,
+            patch(
+                "ccbot.handlers.status_polling._probe_topics",
+                new_callable=AsyncMock,
+            ),
+            patch(
+                "ccbot.handlers.status_polling.clear_topic_state",
+                new_callable=AsyncMock,
+            ) as mock_clear,
+            patch(
+                "ccbot.handlers.status_polling.asyncio.sleep",
+                new_callable=AsyncMock,
+                side_effect=asyncio.CancelledError,
+            ),
+            patch.object(
+                probe_sm, "unbind_thread", wraps=probe_sm.unbind_thread
+            ) as mock_unbind,
+            patch.object(
+                probe_sm, "remove_window_state", wraps=probe_sm.remove_window_state
+            ) as mock_remove_state,
+        ):
+            mock_tmux.find_window_by_id = AsyncMock(return_value=None)
+
+            with pytest.raises(asyncio.CancelledError):
+                await status_poll_loop(mock_bot)
+
+        assert probe_sm.get_window_for_thread(1, 201) is None
+        assert "@42" not in probe_sm.window_states
+        mock_unbind.assert_called_once_with(1, 201)
+        mock_remove_state.assert_called_once_with("@42")
+        mock_clear.assert_awaited_once_with(1, 201, mock_bot)
