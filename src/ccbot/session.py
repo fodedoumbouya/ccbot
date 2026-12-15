@@ -213,7 +213,10 @@ class SessionManager:
         1. Old-format migration: window_name keys → window_id keys
         2. Stale IDs: window_id no longer exists but display name matches a live window
 
-        Builds {window_name: window_id} from live windows, then remaps or drops entries.
+        Suspended window_states are never re-resolved by name; they stay under
+        their original ID so their topic can resume them later. Non-suspended
+        stale entries only remap by name when the target live window ID is
+        unoccupied and unambiguous (no other stale entry maps to the same live ID).
         """
         windows = await tmux_manager.list_windows()
         live_by_name: dict[str, str] = {}  # window_name -> window_id
@@ -232,42 +235,106 @@ class SessionManager:
 
         changed = False
 
-        # --- Migrate window_states ---
+        # --- Pass 1: Keep live and suspended window_states; collect stale candidates ---
         new_window_states: dict[str, WindowState] = {}
         preserved_suspended: set[str] = set()
+        stale_ws_keys: list[str] = []
         for key, ws in self.window_states.items():
             if self._is_window_id(key):
                 if key in live_ids:
                     new_window_states[key] = ws
+                elif ws.suspended:
+                    # Suspended windows are NEVER re-resolved by name
+                    new_window_states[key] = ws
+                    preserved_suspended.add(key)
+                    logger.info(
+                        "Preserving suspended window_state %s (name=%s)",
+                        key,
+                        old_names.get(key, key),
+                    )
                 else:
-                    # Stale ID — try re-resolve by display name
-                    display = old_names.get(key, key)
-                    new_id = live_by_name.get(display)
-                    if new_id:
-                        logger.info(
-                            "Re-resolved stale window_id %s -> %s (name=%s)",
-                            key,
-                            new_id,
-                            display,
-                        )
-                        new_window_states[new_id] = ws
-                        ws.window_name = display
-                        self.window_display_names[new_id] = display
-                        self.window_display_names.pop(key, None)
-                        changed = True
-                    elif ws.suspended:
-                        # Keep suspended window state so the topic can auto-resume
-                        new_window_states[key] = ws
-                        preserved_suspended.add(key)
-                    else:
-                        logger.info(
-                            "Dropping stale window_state: %s (name=%s)", key, display
-                        )
-                        changed = True
+                    stale_ws_keys.append(key)
+            else:
+                stale_ws_keys.append(key)
+
+        # --- Pass 2: Evaluate name-based remap candidates across state & bindings ---
+        all_stale_keys: set[str] = set(stale_ws_keys)
+        for bindings in self.thread_bindings.values():
+            for val in bindings.values():
+                if self._is_window_id(val):
+                    if val not in live_ids and val not in preserved_suspended:
+                        all_stale_keys.add(val)
+                else:
+                    all_stale_keys.add(val)
+
+        candidate_targets: dict[str, str] = {}  # stale_key -> candidate live window_id
+        target_sources: dict[str, list[str]] = {}  # live_id -> [stale_keys]
+        for key in all_stale_keys:
+            display = old_names.get(key, key) if self._is_window_id(key) else key
+            target_id = live_by_name.get(display)
+            if target_id:
+                candidate_targets[key] = target_id
+                target_sources.setdefault(target_id, []).append(key)
+
+        # Accept a name-based remap only if the target live window is not
+        # already occupied in new_window_states and is unambiguous.
+        remapped: dict[str, str] = {}  # stale_key -> accepted live window_id
+        for key, target_id in candidate_targets.items():
+            if target_id in new_window_states:
+                logger.info(
+                    "Rejecting name-based remap %s -> %s: target already occupied",
+                    key,
+                    target_id,
+                )
+            elif len(target_sources[target_id]) > 1:
+                logger.info(
+                    "Rejecting ambiguous name-based remap %s -> %s: %d stale entries match",
+                    key,
+                    target_id,
+                    len(target_sources[target_id]),
+                )
+            else:
+                remapped[key] = target_id
+
+        # --- Migrate window_states ---
+        for key in stale_ws_keys:
+            ws = self.window_states[key]
+            if self._is_window_id(key):
+                display = old_names.get(key, key)
+                new_id = remapped.get(key)
+                if new_id and new_id not in new_window_states:
+                    logger.info(
+                        "Re-resolved stale window_id %s -> %s (name=%s)",
+                        key,
+                        new_id,
+                        display,
+                    )
+                    new_window_states[new_id] = ws
+                    ws.window_name = display
+                    self.window_display_names[new_id] = display
+                    self.window_display_names.pop(key, None)
+                    changed = True
+                elif key in candidate_targets and ws.session_id and ws.cwd:
+                    # Rejected name match (occupied or ambiguous): keep as suspended
+                    ws.suspended = True
+                    new_window_states[key] = ws
+                    preserved_suspended.add(key)
+                    logger.info(
+                        "Suspending unremappable stale window_state %s (name=%s)",
+                        key,
+                        display,
+                    )
+                    changed = True
+                else:
+                    logger.info(
+                        "Dropping stale window_state: %s (name=%s)", key, display
+                    )
+                    self.window_display_names.pop(key, None)
+                    changed = True
             else:
                 # Old format: key is window_name
-                new_id = live_by_name.get(key)
-                if new_id:
+                new_id = remapped.get(key)
+                if new_id and new_id not in new_window_states:
                     logger.info("Migrating window_state key %s -> %s", key, new_id)
                     ws.window_name = key
                     new_window_states[new_id] = ws
@@ -275,7 +342,8 @@ class SessionManager:
                     changed = True
                 else:
                     logger.info(
-                        "Dropping old-format window_state: %s (no live window)", key
+                        "Dropping old-format window_state: %s (no unambiguous live window)",
+                        key,
                     )
                     changed = True
         self.window_states = new_window_states
@@ -287,32 +355,39 @@ class SessionManager:
                 if self._is_window_id(val):
                     if val in live_ids:
                         new_bindings[tid] = val
-                    else:
+                    elif val in preserved_suspended:
+                        new_bindings[tid] = val
+                        logger.info(
+                            "Preserving suspended thread binding: user=%d, thread=%d, wid=%s",
+                            uid,
+                            tid,
+                            val,
+                        )
+                    elif val in remapped:
+                        new_id = remapped[val]
                         display = old_names.get(val, val)
-                        new_id = live_by_name.get(display)
-                        if new_id:
-                            logger.info(
-                                "Re-resolved thread binding %s -> %s (name=%s)",
-                                val,
-                                new_id,
-                                display,
-                            )
-                            new_bindings[tid] = new_id
-                            self.window_display_names[new_id] = display
-                            changed = True
-                        elif val in preserved_suspended:
-                            new_bindings[tid] = val
-                        else:
-                            logger.info(
-                                "Dropping stale thread binding: user=%d, thread=%d, wid=%s",
-                                uid,
-                                tid,
-                                val,
-                            )
-                            changed = True
+                        logger.info(
+                            "Re-resolved thread binding %s -> %s (name=%s)",
+                            val,
+                            new_id,
+                            display,
+                        )
+                        new_bindings[tid] = new_id
+                        self.window_display_names[new_id] = display
+                        self.window_display_names.pop(val, None)
+                        changed = True
+                    else:
+                        logger.info(
+                            "Dropping stale thread binding: user=%d, thread=%d, wid=%s",
+                            uid,
+                            tid,
+                            val,
+                        )
+                        self.window_display_names.pop(val, None)
+                        changed = True
                 else:
                     # Old format: val is window_name
-                    new_id = live_by_name.get(val)
+                    new_id = remapped.get(val)
                     if new_id:
                         logger.info("Migrating thread binding %s -> %s", val, new_id)
                         new_bindings[tid] = new_id
@@ -326,6 +401,30 @@ class SessionManager:
                             val,
                         )
                         changed = True
+
+            # Enforce uniqueness: at most one thread per window_id per user
+            threads_by_wid: dict[str, list[int]] = {}
+            for tid, wid in new_bindings.items():
+                threads_by_wid.setdefault(wid, []).append(tid)
+
+            for wid, tids in threads_by_wid.items():
+                if len(tids) <= 1:
+                    continue
+                unchanged = [t for t in tids if bindings.get(t) == wid]
+                keeper = unchanged[0] if unchanged else tids[0]
+                for t in tids:
+                    if t != keeper:
+                        logger.warning(
+                            "Unbinding duplicate thread binding: user=%d, thread=%d, "
+                            "wid=%s (kept thread=%d)",
+                            uid,
+                            t,
+                            wid,
+                            keeper,
+                        )
+                        del new_bindings[t]
+                        changed = True
+
             self.thread_bindings[uid] = new_bindings
 
         # Remove empty user entries
@@ -338,22 +437,20 @@ class SessionManager:
             new_offsets: dict[str, int] = {}
             for key, offset in offsets.items():
                 if self._is_window_id(key):
-                    if key in live_ids:
+                    if key in live_ids or key in preserved_suspended:
                         new_offsets[key] = offset
-                    else:
-                        display = old_names.get(key, key)
-                        new_id = live_by_name.get(display)
-                        if new_id:
+                    elif key in remapped:
+                        new_id = remapped[key]
+                        if new_id not in new_offsets:
                             new_offsets[new_id] = offset
-                            changed = True
-                        elif key in preserved_suspended:
-                            new_offsets[key] = offset
-                        else:
-                            changed = True
+                        changed = True
+                    else:
+                        changed = True
                 else:
-                    new_id = live_by_name.get(key)
+                    new_id = remapped.get(key)
                     if new_id:
-                        new_offsets[new_id] = offset
+                        if new_id not in new_offsets:
+                            new_offsets[new_id] = offset
                         changed = True
                     else:
                         changed = True
