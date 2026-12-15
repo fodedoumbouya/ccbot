@@ -10,8 +10,9 @@ All Claude Code text patterns live here. To support a new UI type or
 a changed Claude Code version, edit UI_PATTERNS / STATUS_SPINNERS.
 
 Key functions: is_interactive_ui(), extract_interactive_content(),
-is_claude_ready(), plan_choice(), parse_status_line(), strip_pane_chrome(),
-extract_bash_output().
+is_claude_ready(), plan_choice(), plan_option(), parse_numbered_options(),
+find_free_text_option(), is_free_text_option_title(), parse_status_line(),
+strip_pane_chrome(), extract_bash_output().
 """
 
 import re
@@ -60,6 +61,15 @@ UI_PATTERNS: list[UIPattern] = [
             re.compile(r"^\s*ctrl-g to edit in "),
             re.compile(r"^\s*Esc to (cancel|exit)"),
         ),
+    ),
+    UIPattern(
+        name="AskUserQuestion",
+        top=(re.compile(r"^\s*Ask\s+·\s+"),),
+        bottom=(
+            re.compile(r"enter to select", re.IGNORECASE),
+            re.compile(r"esc to cancel", re.IGNORECASE),
+        ),
+        min_gap=2,
     ),
     UIPattern(
         name="AskUserQuestion",
@@ -135,6 +145,8 @@ UI_PATTERNS: list[UIPattern] = [
 # ── Post-processing ──────────────────────────────────────────────────────
 
 _RE_LONG_DASH = re.compile(r"^─{5,}$")
+_RE_ASK_HEADER = re.compile(r"^\s*Ask\s+·\s+")
+_RE_QUESTION_BAR = re.compile(r"^\s*│\s?(.*)$")
 
 
 def _shorten_separators(text: str) -> str:
@@ -142,6 +154,59 @@ def _shorten_separators(text: str) -> str:
     return "\n".join(
         "─────" if _RE_LONG_DASH.match(line) else line for line in text.split("\n")
     )
+
+
+def _format_ask_question(region_lines: list[str]) -> str:
+    """Format the ``Ask · <topic>`` layout cleanly for mobile Telegram display.
+
+    Strips the leading ``│`` bar from question lines and formats each numbered
+    option with its wrapped description lines so the owner can read it easily.
+    Falls back to bar-stripped raw lines if no numbered options are parsed.
+    """
+    header = region_lines[0].strip()
+    body_lines = region_lines[1:]
+    # Drop trailing footer hint line (e.g. "↑/↓ to navigate · enter to select · esc to cancel")
+    if body_lines and (
+        re.search(r"enter to select|esc to cancel", body_lines[-1], re.IGNORECASE)
+    ):
+        body_lines = body_lines[:-1]
+
+    question_paragraphs: list[str] = []
+    current_para: list[str] = []
+    for line in body_lines:
+        m = _RE_QUESTION_BAR.match(line)
+        if m:
+            piece = m.group(1).strip()
+            if piece:
+                current_para.append(piece)
+            elif current_para:
+                question_paragraphs.append(" ".join(current_para))
+                current_para = []
+    if current_para:
+        question_paragraphs.append(" ".join(current_para))
+
+    options = parse_numbered_options("\n".join(body_lines))
+    if not options:
+        cleaned = [header]
+        for line in body_lines:
+            m = _RE_QUESTION_BAR.match(line)
+            cleaned.append(m.group(1) if m else line)
+        return _shorten_separators("\n".join(cleaned).rstrip())
+
+    sections: list[str] = [header]
+    if question_paragraphs:
+        sections.append("\n".join(question_paragraphs))
+
+    opt_blocks: list[str] = []
+    for opt in options:
+        prefix = "❯ " if opt.is_highlighted else ""
+        opt_text = f"{prefix}{opt.number}. {opt.title}"
+        if opt.description:
+            opt_text += "\n  " + " ".join(opt.description)
+        opt_blocks.append(opt_text)
+    sections.append("\n\n".join(opt_blocks))
+
+    return "\n\n".join(sections)
 
 
 # ── Core extraction ──────────────────────────────────────────────────────
@@ -178,7 +243,13 @@ def _try_extract(lines: list[str], pattern: UIPattern) -> InteractiveUIContent |
     if bottom_idx is None or bottom_idx - top_idx < pattern.min_gap:
         return None
 
-    content = "\n".join(lines[top_idx : bottom_idx + 1]).rstrip()
+    region = lines[top_idx : bottom_idx + 1]
+    if pattern.name == "AskUserQuestion" and _RE_ASK_HEADER.match(region[0]):
+        return InteractiveUIContent(
+            content=_format_ask_question(region), name=pattern.name
+        )
+
+    content = "\n".join(region).rstrip()
     return InteractiveUIContent(content=_shorten_separators(content), name=pattern.name)
 
 
@@ -207,14 +278,28 @@ def is_interactive_ui(pane_text: str) -> bool:
     return extract_interactive_content(pane_text) is not None
 
 
-# ── Readiness detection & Approve/Deny choice planning ──────────────────
+# ── Readiness detection & Approve/Deny / Option choice planning ─────────
 
 _RE_HIGHLIGHTED_OPTION = re.compile(r"^(\s*)❯(\s+)(\S.*)$")
-_RE_NUMBERED_OPTION = re.compile(r"^\d+\.\s+(.+)$")
+_RE_NUMBERED_OPTION = re.compile(r"^(\d+)\.\s+(.+)$")
 _RE_OPTION_NUMBER_PREFIX = re.compile(r"^\d+\.\s*")
-_RE_UI_FOOTER = re.compile(r"^\s*(?:Enter to |Esc to |Tab to |ctrl-)", re.IGNORECASE)
+_RE_UI_FOOTER = re.compile(
+    r"^\s*(?:Enter to |Esc to |Tab to |ctrl-|↑/↓)", re.IGNORECASE
+)
 _RE_OPT_YES = re.compile(r"^yes(?:\b|$)", re.IGNORECASE)
 _RE_OPT_NO = re.compile(r"^no(?:\b|$)", re.IGNORECASE)
+_RE_OPT_TYPE_SOMETHING = re.compile(r"^type\s+something\b", re.IGNORECASE)
+_RE_OPT_OTHER = re.compile(r"^other(?:\b|$)", re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class PromptOption:
+    """A numbered option parsed from an interactive terminal prompt."""
+
+    number: int
+    title: str
+    description: tuple[str, ...] = ()
+    is_highlighted: bool = False
 
 
 def _is_separator_line(line: str, min_len: int = 4) -> bool:
@@ -361,6 +446,158 @@ def plan_choice(pane_text: str, want: Literal["yes", "no"]) -> list[str] | None:
     if delta < 0:
         return ["Up"] * (-delta) + ["Enter"]
     return ["Enter"]
+
+
+def parse_numbered_options(pane_text: str) -> list[PromptOption]:
+    """Parse the contiguous numbered option list around the highlighted ``❯`` line.
+
+    Locates the bottom-most highlighted numbered option (``❯ <n>. <title>``) and
+    collects sibling numbered options above and below it, attaching indented
+    description lines to their preceding option.
+
+    Returns an empty list if no highlighted numbered option is found.
+    """
+    if not pane_text:
+        return []
+
+    lines = pane_text.splitlines()
+
+    hi_idx: int | None = None
+    hi_match: re.Match[str] | None = None
+    hi_num_match: re.Match[str] | None = None
+    for i in range(len(lines) - 1, -1, -1):
+        m = _RE_HIGHLIGHTED_OPTION.match(lines[i])
+        if m:
+            nm = _RE_NUMBERED_OPTION.match(m.group(3).strip())
+            if nm:
+                hi_idx = i
+                hi_match = m
+                hi_num_match = nm
+                break
+
+    if hi_idx is None or hi_match is None or hi_num_match is None:
+        return []
+
+    marker_indent = len(hi_match.group(1))
+    text_col = marker_indent + 1 + len(hi_match.group(2))
+
+    # Scan upwards from hi_idx - 1; description lines appear below their option
+    # in the pane, so when scanning up they precede their owning option line.
+    above: list[PromptOption] = []
+    pending_desc: list[str] = []
+    for idx in range(hi_idx - 1, -1, -1):
+        line = lines[idx]
+        if _is_option_boundary(line):
+            break
+        indent = _leading_spaces(line)
+        if indent <= marker_indent:
+            break
+        stripped = line.strip()
+        nm = _RE_NUMBERED_OPTION.match(stripped)
+        if nm:
+            above.append(
+                PromptOption(
+                    number=int(nm.group(1)),
+                    title=nm.group(2).strip(),
+                    description=tuple(reversed(pending_desc)),
+                    is_highlighted=False,
+                )
+            )
+            pending_desc = []
+        elif indent > text_col:
+            pending_desc.append(stripped)
+        else:
+            break
+    above.reverse()
+
+    # Scan downwards from hi_idx + 1; description lines immediately following
+    # hi_idx belong to the highlighted option itself.
+    hi_desc_lines: list[str] = []
+    below_items: list[tuple[int, str, list[str]]] = []
+    active_desc: list[str] = hi_desc_lines
+    for idx in range(hi_idx + 1, len(lines)):
+        line = lines[idx]
+        if _is_option_boundary(line):
+            break
+        indent = _leading_spaces(line)
+        if indent <= marker_indent:
+            break
+        stripped = line.strip()
+        nm = _RE_NUMBERED_OPTION.match(stripped)
+        if nm:
+            desc_bucket: list[str] = []
+            below_items.append((int(nm.group(1)), nm.group(2).strip(), desc_bucket))
+            active_desc = desc_bucket
+        elif indent > text_col:
+            active_desc.append(stripped)
+        else:
+            break
+
+    hi_opt = PromptOption(
+        number=int(hi_num_match.group(1)),
+        title=hi_num_match.group(2).strip(),
+        description=tuple(hi_desc_lines),
+        is_highlighted=True,
+    )
+    below_opts = [
+        PromptOption(
+            number=num,
+            title=title,
+            description=tuple(desc),
+            is_highlighted=False,
+        )
+        for num, title, desc in below_items
+    ]
+    return [*above, hi_opt, *below_opts]
+
+
+def plan_option(pane_text: str, n: int) -> list[str] | None:
+    """Plan tmux key names to select numbered option *n* in an interactive prompt.
+
+    Computes the vertical navigation (``Down`` / ``Up``) from the currently
+    highlighted ``❯`` option to the option numbered *n*, followed by ``Enter``.
+    Returns ``None`` if the prompt cannot be parsed or option *n* is absent.
+    """
+    if n < 1:
+        return None
+    options = parse_numbered_options(pane_text)
+    if not options:
+        return None
+
+    hi_pos = next((i for i, opt in enumerate(options) if opt.is_highlighted), None)
+    target = next((i for i, opt in enumerate(options) if opt.number == n), None)
+    if hi_pos is None or target is None:
+        return None
+
+    delta = target - hi_pos
+    if delta > 0:
+        return ["Down"] * delta + ["Enter"]
+    if delta < 0:
+        return ["Up"] * (-delta) + ["Enter"]
+    return ["Enter"]
+
+
+def is_free_text_option_title(title: str) -> bool:
+    """Return True if an option title represents a free-text input choice."""
+    stripped = title.strip()
+    return bool(_RE_OPT_TYPE_SOMETHING.match(stripped) or _RE_OPT_OTHER.match(stripped))
+
+
+def find_free_text_option(pane_text: str) -> int | None:
+    """Return the option number for ``Type something else`` / ``Other``, or None.
+
+    Prefers ``Type something ...`` over ``Other ...`` when both are present.
+    """
+    options = parse_numbered_options(pane_text)
+    if not options:
+        return None
+    for opt in options:
+        if _RE_OPT_TYPE_SOMETHING.match(opt.title):
+            return opt.number
+    for opt in options:
+        if _RE_OPT_OTHER.match(opt.title):
+            return opt.number
+    return None
 
 
 # ── Status line parsing ─────────────────────────────────────────────────

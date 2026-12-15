@@ -44,6 +44,7 @@ CB_ASK_REFRESH = "aq:ref:"  # aq:ref:<window>
 CB_ASK_APPROVE = "aq:ok:"  # aq:ok:<window>
 CB_ASK_DENY = "aq:no:"  # aq:no:<window>
 CB_ASK_MORE = "aq:more:"  # aq:more:<window>
+CB_ASK_OPTION = "aq:opt:"  # aq:opt:<n>:<window>
 
 # Session picker (resume existing session)
 CB_SESSION_SELECT = "rs:sel:"  # rs:sel:<index>

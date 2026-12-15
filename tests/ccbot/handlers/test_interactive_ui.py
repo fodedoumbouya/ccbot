@@ -12,6 +12,7 @@ from ccbot.handlers.callback_data import (
     CB_ASK_ESC,
     CB_ASK_LEFT,
     CB_ASK_MORE,
+    CB_ASK_OPTION,
     CB_ASK_RIGHT,
     CB_ASK_SPACE,
     CB_ASK_TAB,
@@ -27,6 +28,7 @@ from ccbot.handlers.interactive_ui import (
     pop_pending_messages,
     requeue_pending_messages_front,
 )
+from ccbot.terminal_parser import PromptOption
 
 
 @pytest.fixture
@@ -42,6 +44,7 @@ def mock_bot():
 def _clear_interactive_state():
     """Ensure interactive state is clean before and after each test."""
     from ccbot.handlers.interactive_ui import (
+        _awaiting_free_text,
         _interactive_expanded,
         _interactive_mode,
         _interactive_msgs,
@@ -52,11 +55,13 @@ def _clear_interactive_state():
     _interactive_msgs.clear()
     _interactive_expanded.clear()
     _pending_messages.clear()
+    _awaiting_free_text.clear()
     yield
     _interactive_mode.clear()
     _interactive_msgs.clear()
     _interactive_expanded.clear()
     _pending_messages.clear()
+    _awaiting_free_text.clear()
 
 
 @pytest.mark.usefixtures("_clear_interactive_state")
@@ -184,3 +189,121 @@ class TestPendingMessageHolder:
 
         clear_pending_messages(1, 42)
         assert has_pending_messages(1, 42) is False
+
+
+_SAMPLE_NEW_ASK_PANE = (
+    "  Ask · New dinner\n"
+    "  │ Which easy dinner should replace Crousti tacos au bœuf & avocat in Coach\n"
+    "  │ Lun, Coach Mer and Coach Jeu (Mon, Wed, Thu)?\n"
+    "  ❯ 1. Poulet & riz sauté aux légumes\n"
+    "       One pan, 9 min. Already in Coach Mar and Coach Ven (Tue, Fri). 557\n"
+    "       kcal, 22 g fat per portion.\n"
+    "    2. Classic Cheeseburger\n"
+    "       Your earlier pick. Burger bun, not one pan. 663 kcal per portion.\n"
+    "    3. Other (tell me the recipe)\n"
+    "       Send the Jow recipe name or link you want. I will check it before\n"
+    "       adding.\n"
+    "    4. Type something else\n"
+    "  ↑/↓ to navigate · enter to select · esc to cancel\n"
+)
+
+
+class TestAskUserOptionKeyboard:
+    def test_collapsed_layout_has_option_buttons_and_more(self):
+        options = [
+            PromptOption(1, "Poulet & riz sauté aux légumes", (), True),
+            PromptOption(
+                2,
+                "A very long option title that exceeds thirty characters easily",
+                (),
+                False,
+            ),
+            PromptOption(3, "Type something else", (), False),
+        ]
+        kb = _build_interactive_keyboard(
+            "@12", ui_name="AskUserQuestion", expanded=False, options=options
+        )
+        rows = kb.inline_keyboard
+        assert len(rows) == 4
+        assert rows[0][0].text == "1. Poulet & riz sauté aux légumes"
+        assert rows[0][0].callback_data == f"{CB_ASK_OPTION}1:@12"
+        # Title truncated to ~30 chars with ellipsis
+        assert rows[1][0].text.startswith("2. ")
+        assert rows[1][0].text.endswith("…")
+        assert len(rows[1][0].text) <= 34
+        assert rows[1][0].callback_data == f"{CB_ASK_OPTION}2:@12"
+        assert rows[2][0].text == "3. Type something else"
+        assert rows[2][0].callback_data == f"{CB_ASK_OPTION}3:@12"
+        assert [b.text for b in rows[3]] == ["⋯ More"]
+        assert rows[3][0].callback_data == f"{CB_ASK_MORE}@12"
+        for row in rows:
+            for btn in row:
+                assert btn.callback_data is not None
+                assert len(btn.callback_data.encode("utf-8")) <= 64
+
+    def test_expanded_layout_adds_navigation_rows(self):
+        options = [PromptOption(1, "Alpha", (), True), PromptOption(2, "Beta")]
+        kb = _build_interactive_keyboard(
+            "@12", ui_name="AskUserQuestion", expanded=True, options=options
+        )
+        rows = kb.inline_keyboard
+        assert len(rows) == 6  # 2 option rows + Less + 3 nav rows
+        assert [b.text for b in rows[2]] == ["⋯ Less"]
+        all_cb = [b.callback_data for row in rows for b in row if b.callback_data]
+        assert any(CB_ASK_UP in d for d in all_cb)
+        assert any(CB_ASK_DOWN in d for d in all_cb)
+        assert any(CB_ASK_ENTER in d for d in all_cb)
+        assert any(CB_ASK_ESC in d for d in all_cb)
+
+    def test_old_checkbox_ask_user_without_options_keeps_nav_keyboard(self):
+        kb = _build_interactive_keyboard(
+            "@12", ui_name="AskUserQuestion", expanded=False, options=[]
+        )
+        all_cb = [
+            b.callback_data
+            for row in kb.inline_keyboard
+            for b in row
+            if b.callback_data
+        ]
+        assert any(CB_ASK_UP in d for d in all_cb)
+        assert any(CB_ASK_ENTER in d for d in all_cb)
+        assert not any(CB_ASK_MORE in d for d in all_cb)
+
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("_clear_interactive_state")
+    async def test_handle_interactive_ui_sends_formatted_text_and_option_buttons(
+        self, mock_bot: AsyncMock
+    ):
+        window_id = "@7"
+        mock_window = MagicMock()
+        mock_window.window_id = window_id
+
+        with (
+            patch("ccbot.handlers.interactive_ui.tmux_manager") as mock_tmux,
+            patch("ccbot.handlers.interactive_ui.session_manager") as mock_sm,
+        ):
+            mock_tmux.find_window_by_id = AsyncMock(return_value=mock_window)
+            mock_tmux.capture_pane = AsyncMock(return_value=_SAMPLE_NEW_ASK_PANE)
+            mock_sm.resolve_chat_id.return_value = 100
+
+            result = await handle_interactive_ui(
+                mock_bot, user_id=1, window_id=window_id, thread_id=42
+            )
+
+        assert result is True
+        mock_bot.send_message.assert_called_once()
+        kwargs = mock_bot.send_message.call_args.kwargs
+        text = kwargs["text"]
+        assert "│" not in text
+        assert "Which easy dinner should replace" in text
+        assert "One pan, 9 min." in text
+        assert "Your earlier pick." in text
+        rows = kwargs["reply_markup"].inline_keyboard
+        assert len(rows) == 5  # 4 options + More
+        assert [r[0].callback_data for r in rows[:4]] == [
+            f"{CB_ASK_OPTION}1:@7",
+            f"{CB_ASK_OPTION}2:@7",
+            f"{CB_ASK_OPTION}3:@7",
+            f"{CB_ASK_OPTION}4:@7",
+        ]
+        assert rows[4][0].text == "⋯ More"

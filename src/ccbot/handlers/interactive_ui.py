@@ -21,8 +21,14 @@ import logging
 from telegram import Bot, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.error import BadRequest, TelegramError
 
+from ..pending_tools import pending_tool_tracker
 from ..session import session_manager
-from ..terminal_parser import extract_interactive_content, is_interactive_ui
+from ..terminal_parser import (
+    PromptOption,
+    extract_interactive_content,
+    is_interactive_ui,
+    parse_numbered_options,
+)
 from ..tmux_manager import tmux_manager
 from .callback_data import (
     CB_ASK_APPROVE,
@@ -32,6 +38,7 @@ from .callback_data import (
     CB_ASK_ESC,
     CB_ASK_LEFT,
     CB_ASK_MORE,
+    CB_ASK_OPTION,
     CB_ASK_REFRESH,
     CB_ASK_RIGHT,
     CB_ASK_SPACE,
@@ -61,6 +68,13 @@ _interactive_expanded: dict[tuple[int, int], bool] = {}
 # Per-topic held messages while an interactive prompt is open: (user_id, thread_id_or_0) -> texts
 _pending_messages: dict[tuple[int, int], list[str]] = {}
 
+# Track topics where user selected a free-text AskUserQuestion option ("Type something else" / "Other"):
+# (user_id, thread_id_or_0) -> window_id
+_awaiting_free_text: dict[tuple[int, int], str] = {}
+
+# Max characters of option title shown in AskUserQuestion inline button labels
+_OPTION_TITLE_MAX_LEN = 30
+
 
 def get_interactive_window(user_id: int, thread_id: int | None = None) -> str | None:
     """Get the window_id for user's interactive mode."""
@@ -88,6 +102,30 @@ def clear_interactive_mode(user_id: int, thread_id: int | None = None) -> None:
     ikey = (user_id, thread_id or 0)
     _interactive_mode.pop(ikey, None)
     _interactive_expanded.pop(ikey, None)
+    _awaiting_free_text.pop(ikey, None)
+
+
+def set_awaiting_free_text(
+    user_id: int,
+    window_id: str,
+    thread_id: int | None = None,
+) -> None:
+    """Mark a topic as awaiting free-text input after selecting 'Type something else'."""
+    _awaiting_free_text[(user_id, thread_id or 0)] = window_id
+
+
+def is_awaiting_free_text(
+    user_id: int,
+    window_id: str,
+    thread_id: int | None = None,
+) -> bool:
+    """Return True if the topic selected a free-text option for *window_id*."""
+    return _awaiting_free_text.get((user_id, thread_id or 0)) == window_id
+
+
+def clear_awaiting_free_text(user_id: int, thread_id: int | None = None) -> None:
+    """Clear free-text waiting state for a topic."""
+    _awaiting_free_text.pop((user_id, thread_id or 0), None)
 
 
 def get_interactive_msg_id(user_id: int, thread_id: int | None = None) -> int | None:
@@ -157,15 +195,26 @@ def clear_pending_messages(user_id: int, thread_id: int | None = None) -> None:
     _pending_messages.pop((user_id, thread_id or 0), None)
 
 
+def _format_option_button_label(number: int, title: str) -> str:
+    """Format an inline button label: '<n>. <first ~30 chars of title>'."""
+    clean = title.strip()
+    if len(clean) > _OPTION_TITLE_MAX_LEN:
+        clean = clean[: _OPTION_TITLE_MAX_LEN - 1].rstrip() + "…"
+    return f"{number}. {clean}"
+
+
 def _build_interactive_keyboard(
     window_id: str,
     ui_name: str = "",
     *,
     expanded: bool = False,
+    options: list[PromptOption] | None = None,
 ) -> InlineKeyboardMarkup:
     """Build keyboard for interactive UI navigation.
 
     ``ui_name`` controls the layout:
+      - ``AskUserQuestion`` with numbered ``options`` gets one button per
+        option and a ``⋯ More`` toggle that collapses/expands navigation rows.
       - ``TrustFolder``, ``PermissionPrompt``, ``BashApproval`` get top-row
         ``✅ Approve`` / ``❌ Deny`` buttons and a ``⋯ More`` toggle that
         collapses/expands the full navigation keyboard below them.
@@ -174,7 +223,28 @@ def _build_interactive_keyboard(
     """
     rows: list[list[InlineKeyboardButton]] = []
 
-    if ui_name in APPROVE_DENY_UI_NAMES:
+    if ui_name == "AskUserQuestion" and options:
+        for opt in options:
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        _format_option_button_label(opt.number, opt.title),
+                        callback_data=f"{CB_ASK_OPTION}{opt.number}:{window_id}"[:64],
+                    )
+                ]
+            )
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    "⋯ Less" if expanded else "⋯ More",
+                    callback_data=f"{CB_ASK_MORE}{window_id}"[:64],
+                ),
+            ]
+        )
+        if not expanded:
+            return InlineKeyboardMarkup(rows)
+
+    elif ui_name in APPROVE_DENY_UI_NAMES:
         rows.append(
             [
                 InlineKeyboardButton(
@@ -293,10 +363,14 @@ async def handle_interactive_ui(
     await flush_final_text(bot, user_id, window_id, thread_id, wait_for_delivery=True)
 
     # Build message with navigation keyboard
+    options = (
+        parse_numbered_options(pane_text) if content.name == "AskUserQuestion" else None
+    )
     keyboard = _build_interactive_keyboard(
         window_id,
         ui_name=content.name,
         expanded=_interactive_expanded.get(ikey, False),
+        options=options,
     )
 
     # Send as plain text (no markdown conversion)
@@ -378,6 +452,7 @@ async def clear_interactive_msg(
     msg_id = _interactive_msgs.pop(ikey, None)
     _interactive_mode.pop(ikey, None)
     _interactive_expanded.pop(ikey, None)
+    _awaiting_free_text.pop(ikey, None)
     logger.debug(
         "Clear interactive msg: user=%d, thread=%s, msg_id=%s",
         user_id,
@@ -422,6 +497,7 @@ async def deliver_pending_messages(
             if pending_text.strip().lower() == "/clear":
                 session_manager.clear_window_session(window_id)
                 clear_final_text_for_window(window_id)
+                pending_tool_tracker.clear_window(window_id)
         else:
             logger.warning(
                 "Failed to deliver held message to window %s: %s",

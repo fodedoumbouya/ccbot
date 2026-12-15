@@ -18,11 +18,13 @@ from ccbot.handlers.callback_data import (
     CB_ASK_APPROVE,
     CB_ASK_DENY,
     CB_ASK_MORE,
+    CB_ASK_OPTION,
 )
 from ccbot.handlers.interactive_ui import (
     get_pending_messages,
     has_pending_messages,
     hold_pending_message,
+    is_awaiting_free_text,
     is_interactive_expanded,
 )
 from ccbot.session import SessionManager
@@ -62,6 +64,7 @@ _PERM_NO_DENY_OPT = (
 def _clean_interactive_state():
     """Reset interactive UI & pending-message globals around every test."""
     from ccbot.handlers.interactive_ui import (
+        _awaiting_free_text,
         _interactive_expanded,
         _interactive_mode,
         _interactive_msgs,
@@ -72,11 +75,13 @@ def _clean_interactive_state():
     _interactive_msgs.clear()
     _interactive_expanded.clear()
     _pending_messages.clear()
+    _awaiting_free_text.clear()
     yield
     _interactive_mode.clear()
     _interactive_msgs.clear()
     _interactive_expanded.clear()
     _pending_messages.clear()
+    _awaiting_free_text.clear()
 
 
 @pytest.fixture
@@ -599,3 +604,219 @@ class TestApproveDenyCallbacks:
 
         assert mock_ui.call_count == 2
         assert query.answer.call_count == 2
+
+
+# ── AskUserQuestion option buttons & Type something else flow ────────────
+
+_ASK_USER_WITH_TYPE_SOMETHING = (
+    "  Ask · New dinner\n"
+    "  │ Which easy dinner should replace Crousti tacos au bœuf & avocat in Coach\n"
+    "  │ Lun, Coach Mer and Coach Jeu (Mon, Wed, Thu)?\n"
+    "  ❯ 1. Poulet & riz sauté aux légumes\n"
+    "       One pan, 9 min.\n"
+    "    2. Classic Cheeseburger\n"
+    "       Your earlier pick.\n"
+    "    3. Other (tell me the recipe)\n"
+    "       Send the Jow recipe name or link you want.\n"
+    "    4. Type something else\n"
+    "  ↑/↓ to navigate · enter to select · esc to cancel\n"
+)
+
+_ASK_USER_WITHOUT_FREE_TEXT = (
+    "  Ask · Deploy target\n"
+    "  │ Which environment?\n"
+    "  ❯ 1. Staging\n"
+    "    2. Production\n"
+    "  ↑/↓ to navigate · enter to select · esc to cancel\n"
+)
+
+
+class TestAskUserOptionCallbacksAndFreeText:
+    @pytest.mark.asyncio
+    async def test_option_button_sends_down_and_enter(self) -> None:
+        update, query = _make_cb_update(f"{CB_ASK_OPTION}2:@5")
+        context = _make_context()
+
+        with (
+            patch("ccbot.bot.is_user_allowed", return_value=True),
+            patch("ccbot.bot.tmux_manager") as mock_tmux,
+            patch(
+                "ccbot.bot.handle_interactive_ui",
+                new_callable=AsyncMock,
+                return_value=False,
+            ) as mock_ui,
+            patch(
+                "ccbot.bot.clear_interactive_msg", new_callable=AsyncMock
+            ) as mock_clear,
+            patch("ccbot.bot.asyncio.sleep", new_callable=AsyncMock),
+        ):
+            mock_tmux.find_window_by_id = AsyncMock(
+                return_value=TmuxWindow("@5", "proj", "/proj")
+            )
+            mock_tmux.capture_pane = AsyncMock(
+                return_value=_ASK_USER_WITH_TYPE_SOMETHING
+            )
+            mock_tmux.send_keys = AsyncMock(return_value=True)
+
+            from ccbot.bot import callback_handler
+
+            await callback_handler(update, context)
+
+        assert mock_tmux.send_keys.call_args_list == [
+            (("@5", "Down"), {"enter": False, "literal": False}),
+            (("@5", "Enter"), {"enter": False, "literal": False}),
+        ]
+        mock_ui.assert_called_once_with(context.bot, 1, "@5", 42)
+        mock_clear.assert_called_once_with(1, context.bot, 42)
+        query.answer.assert_called_once_with("Selected #2")
+
+    @pytest.mark.asyncio
+    async def test_tapping_type_something_else_then_sending_text_delivers_directly(
+        self, isolated_sm: SessionManager
+    ) -> None:
+        sm = isolated_sm
+        sm.bind_thread(1, 42, "@5", window_name="proj")
+
+        cb_update, query = _make_cb_update(f"{CB_ASK_OPTION}4:@5")
+        text_update = _make_text_update("Pasta carbonara")
+        context = _make_context()
+
+        # Pane stays in AskUserQuestion inline-input mode after tapping #4
+        inline_input_pane = (
+            "  Ask · New dinner\n"
+            "  │ Which easy dinner should replace Crousti tacos?\n"
+            "  ❯ 4. Type something else\n"
+            "  esc to cancel\n"
+        )
+
+        with (
+            patch("ccbot.bot.is_user_allowed", return_value=True),
+            patch("ccbot.bot.session_manager", sm),
+            patch("ccbot.bot.tmux_manager") as mock_tmux,
+            patch("ccbot.bot.safe_reply", new_callable=AsyncMock) as mock_reply,
+            patch("ccbot.bot.enqueue_status_update", new_callable=AsyncMock),
+            patch(
+                "ccbot.bot.handle_interactive_ui",
+                new_callable=AsyncMock,
+                return_value=True,
+            ),
+            patch("ccbot.bot.asyncio.sleep", new_callable=AsyncMock),
+            patch.object(
+                sm, "send_to_window", new_callable=AsyncMock, return_value=(True, "ok")
+            ) as mock_send,
+        ):
+            mock_tmux.find_window_by_id = AsyncMock(
+                return_value=TmuxWindow("@5", "proj", "/proj")
+            )
+            mock_tmux.capture_pane = AsyncMock(
+                side_effect=[_ASK_USER_WITH_TYPE_SOMETHING, inline_input_pane]
+            )
+            mock_tmux.send_keys = AsyncMock(return_value=True)
+
+            from ccbot.bot import callback_handler, text_handler
+
+            await callback_handler(cb_update, context)
+            assert is_awaiting_free_text(1, "@5", 42) is True
+            assert mock_tmux.send_keys.call_args_list == [
+                (("@5", "Down"), {"enter": False, "literal": False}),
+                (("@5", "Down"), {"enter": False, "literal": False}),
+                (("@5", "Down"), {"enter": False, "literal": False}),
+                (("@5", "Enter"), {"enter": False, "literal": False}),
+            ]
+            query.answer.assert_called_once_with("Selected #4")
+
+            mock_tmux.send_keys.reset_mock()
+            await text_handler(text_update, context)
+
+        # Next text message is delivered directly — NOT held, and NO extra navigation
+        mock_tmux.send_keys.assert_not_called()
+        mock_send.assert_called_once_with("@5", "Pasta carbonara")
+        assert has_pending_messages(1, 42) is False
+        assert is_awaiting_free_text(1, "@5", 42) is False
+        mock_reply.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_text_without_tapping_selects_type_something_else_then_sends(
+        self, isolated_sm: SessionManager
+    ) -> None:
+        sm = isolated_sm
+        sm.bind_thread(1, 42, "@5", window_name="proj")
+
+        update = _make_text_update("Salmon poke bowl")
+        context = _make_context()
+
+        with (
+            patch("ccbot.bot.is_user_allowed", return_value=True),
+            patch("ccbot.bot.session_manager", sm),
+            patch("ccbot.bot.tmux_manager") as mock_tmux,
+            patch("ccbot.bot.safe_reply", new_callable=AsyncMock) as mock_reply,
+            patch("ccbot.bot.enqueue_status_update", new_callable=AsyncMock),
+            patch("ccbot.bot.asyncio.sleep", new_callable=AsyncMock),
+            patch.object(
+                sm, "send_to_window", new_callable=AsyncMock, return_value=(True, "ok")
+            ) as mock_send,
+        ):
+            mock_tmux.find_window_by_id = AsyncMock(
+                return_value=TmuxWindow("@5", "proj", "/proj")
+            )
+            mock_tmux.capture_pane = AsyncMock(
+                return_value=_ASK_USER_WITH_TYPE_SOMETHING
+            )
+            mock_tmux.send_keys = AsyncMock(return_value=True)
+
+            from ccbot.bot import text_handler
+
+            await text_handler(update, context)
+
+        assert mock_tmux.send_keys.call_args_list == [
+            (("@5", "Down"), {"enter": False, "literal": False}),
+            (("@5", "Down"), {"enter": False, "literal": False}),
+            (("@5", "Down"), {"enter": False, "literal": False}),
+            (("@5", "Enter"), {"enter": False, "literal": False}),
+        ]
+        mock_send.assert_called_once_with("@5", "Salmon poke bowl")
+        assert has_pending_messages(1, 42) is False
+        mock_reply.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_text_held_when_ask_user_has_no_free_text_option(
+        self, isolated_sm: SessionManager
+    ) -> None:
+        sm = isolated_sm
+        sm.bind_thread(1, 42, "@5", window_name="proj")
+
+        update = _make_text_update("something else")
+        context = _make_context()
+
+        with (
+            patch("ccbot.bot.is_user_allowed", return_value=True),
+            patch("ccbot.bot.session_manager", sm),
+            patch("ccbot.bot.tmux_manager") as mock_tmux,
+            patch("ccbot.bot.safe_reply", new_callable=AsyncMock) as mock_reply,
+            patch("ccbot.bot.enqueue_status_update", new_callable=AsyncMock),
+            patch(
+                "ccbot.bot.handle_interactive_ui",
+                new_callable=AsyncMock,
+                return_value=True,
+            ),
+            patch.object(
+                sm, "send_to_window", new_callable=AsyncMock, return_value=(True, "ok")
+            ) as mock_send,
+        ):
+            mock_tmux.find_window_by_id = AsyncMock(
+                return_value=TmuxWindow("@5", "proj", "/proj")
+            )
+            mock_tmux.capture_pane = AsyncMock(return_value=_ASK_USER_WITHOUT_FREE_TEXT)
+            mock_tmux.send_keys = AsyncMock(return_value=True)
+
+            from ccbot.bot import text_handler
+
+            await text_handler(update, context)
+
+        mock_tmux.send_keys.assert_not_called()
+        mock_send.assert_not_called()
+        assert get_pending_messages(1, 42) == ["something else"]
+        mock_reply.assert_called_once_with(
+            update.message,
+            "⏸ Answer the prompt above first; your message will be sent after.",
+        )
