@@ -5,10 +5,14 @@ import pytest
 from ccbot.terminal_parser import (
     extract_bash_output,
     extract_interactive_content,
+    find_free_text_option,
     is_claude_ready,
+    is_free_text_option_title,
     is_interactive_ui,
+    parse_numbered_options,
     parse_status_line,
     plan_choice,
+    plan_option,
     strip_pane_chrome,
 )
 
@@ -440,3 +444,159 @@ class TestPlanChoice:
         # Settings picker has no Yes/No options — must not falsely send Escape
         assert plan_choice(sample_pane_settings, "yes") is None
         assert plan_choice(sample_pane_settings, "no") is None
+
+
+# ── New AskUserQuestion layout & plan_option ─────────────────────────────
+
+_SAMPLE_ASK_USER_NEW = (
+    "  Ask · New dinner\n"
+    "  │ Which easy dinner should replace Crousti tacos au bœuf & avocat in Coach\n"
+    "  │ Lun, Coach Mer and Coach Jeu (Mon, Wed, Thu)?\n"
+    "  ❯ 1. Poulet & riz sauté aux légumes\n"
+    "       One pan, 9 min. Already in Coach Mar and Coach Ven (Tue, Fri). 557\n"
+    "       kcal, 22 g fat per portion.\n"
+    "    2. Classic Cheeseburger\n"
+    "       Your earlier pick. Burger bun, not one pan. 663 kcal per portion.\n"
+    "    3. Other (tell me the recipe)\n"
+    "       Send the Jow recipe name or link you want. I will check it before\n"
+    "       adding.\n"
+    "    4. Type something else\n"
+    "  ↑/↓ to navigate · enter to select · esc to cancel\n"
+)
+
+
+class TestNewAskUserQuestionLayout:
+    def test_detects_new_ask_layout_and_blocks_ready(self):
+        assert is_interactive_ui(_SAMPLE_ASK_USER_NEW) is True
+        assert is_claude_ready(_SAMPLE_ASK_USER_NEW) is False
+
+    def test_extracts_question_without_bar_and_options_with_descriptions(self):
+        result = extract_interactive_content(_SAMPLE_ASK_USER_NEW)
+        assert result is not None
+        assert result.name == "AskUserQuestion"
+        assert "Ask · New dinner" in result.content
+        assert "│" not in result.content
+        assert (
+            "Which easy dinner should replace Crousti tacos au bœuf & avocat in Coach "
+            "Lun, Coach Mer and Coach Jeu (Mon, Wed, Thu)?"
+        ) in result.content
+        assert "1. Poulet & riz sauté aux légumes" in result.content
+        assert (
+            "One pan, 9 min. Already in Coach Mar and Coach Ven (Tue, Fri). 557 "
+            "kcal, 22 g fat per portion."
+        ) in result.content
+        assert "2. Classic Cheeseburger" in result.content
+        assert (
+            "Your earlier pick. Burger bun, not one pan. 663 kcal per portion."
+        ) in result.content
+        assert "3. Other (tell me the recipe)" in result.content
+        assert (
+            "Send the Jow recipe name or link you want. I will check it before adding."
+        ) in result.content
+        assert "4. Type something else" in result.content
+
+    def test_detects_esc_to_cancel_only_footer(self):
+        pane = (
+            "  Ask · Confirm\n"
+            "  │ Proceed with deployment?\n"
+            "  ❯ 1. Yes\n"
+            "    2. No\n"
+            "  esc to cancel\n"
+        )
+        result = extract_interactive_content(pane)
+        assert result is not None
+        assert result.name == "AskUserQuestion"
+        assert "Proceed with deployment?" in result.content
+        assert "│" not in result.content
+
+    def test_parse_numbered_options_extracts_all_with_descriptions(self):
+        opts = parse_numbered_options(_SAMPLE_ASK_USER_NEW)
+        assert len(opts) == 4
+        assert opts[0].number == 1
+        assert opts[0].title == "Poulet & riz sauté aux légumes"
+        assert opts[0].is_highlighted is True
+        assert len(opts[0].description) == 2
+        assert opts[1].number == 2
+        assert opts[1].title == "Classic Cheeseburger"
+        assert opts[1].is_highlighted is False
+        assert opts[1].description == (
+            "Your earlier pick. Burger bun, not one pan. 663 kcal per portion.",
+        )
+        assert opts[2].number == 3
+        assert opts[2].title == "Other (tell me the recipe)"
+        assert len(opts[2].description) == 2
+        assert opts[3].number == 4
+        assert opts[3].title == "Type something else"
+        assert opts[3].description == ()
+
+    def test_parse_numbered_options_when_cursor_on_third_option(self):
+        pane = _SAMPLE_ASK_USER_NEW.replace("  ❯ 1. Poulet", "    1. Poulet").replace(
+            "    3. Other", "  ❯ 3. Other"
+        )
+        opts = parse_numbered_options(pane)
+        assert [o.number for o in opts] == [1, 2, 3, 4]
+        assert [o.is_highlighted for o in opts] == [False, False, True, False]
+        assert opts[0].description == (
+            "One pan, 9 min. Already in Coach Mar and Coach Ven (Tue, Fri). 557",
+            "kcal, 22 g fat per portion.",
+        )
+        assert opts[1].description == (
+            "Your earlier pick. Burger bun, not one pan. 663 kcal per portion.",
+        )
+        assert opts[2].description == (
+            "Send the Jow recipe name or link you want. I will check it before",
+            "adding.",
+        )
+
+
+class TestPlanOption:
+    def test_exact_sample_from_option_one(self):
+        assert plan_option(_SAMPLE_ASK_USER_NEW, 1) == ["Enter"]
+        assert plan_option(_SAMPLE_ASK_USER_NEW, 2) == ["Down", "Enter"]
+        assert plan_option(_SAMPLE_ASK_USER_NEW, 3) == ["Down", "Down", "Enter"]
+        assert plan_option(_SAMPLE_ASK_USER_NEW, 4) == ["Down", "Down", "Down", "Enter"]
+
+    def test_navigates_up_and_down_from_option_three(self):
+        pane = _SAMPLE_ASK_USER_NEW.replace("  ❯ 1. Poulet", "    1. Poulet").replace(
+            "    3. Other", "  ❯ 3. Other"
+        )
+        assert plan_option(pane, 1) == ["Up", "Up", "Enter"]
+        assert plan_option(pane, 2) == ["Up", "Enter"]
+        assert plan_option(pane, 3) == ["Enter"]
+        assert plan_option(pane, 4) == ["Down", "Enter"]
+
+    def test_out_of_range_and_unparseable_return_none(self, chrome: str):
+        assert plan_option(_SAMPLE_ASK_USER_NEW, 0) is None
+        assert plan_option(_SAMPLE_ASK_USER_NEW, 5) is None
+        assert plan_option("", 1) is None
+        assert plan_option("plain text\nno options here\n", 1) is None
+        assert plan_option(f"● Done\n{chrome}", 1) is None
+        # Unnumbered prompt must not match plan_option
+        trust = " ❯ No, exit\n   Yes, I trust this folder\n Enter to confirm\n"
+        assert plan_option(trust, 1) is None
+
+    def test_find_free_text_option(self):
+        # Sample has both "Other (tell me the recipe)" and "Type something else":
+        # prefers "Type something else" (#4)
+        assert find_free_text_option(_SAMPLE_ASK_USER_NEW) == 4
+        assert is_free_text_option_title("Type something else") is True
+        assert is_free_text_option_title("Other (tell me the recipe)") is True
+        assert is_free_text_option_title("Classic Cheeseburger") is False
+
+        other_only = (
+            "  Ask · Choice\n"
+            "  │ Pick one?\n"
+            "  ❯ 1. Alpha\n"
+            "    2. Other\n"
+            "  ↑/↓ to navigate · enter to select · esc to cancel\n"
+        )
+        assert find_free_text_option(other_only) == 2
+
+        no_free_text = (
+            "  Ask · Choice\n"
+            "  │ Pick one?\n"
+            "  ❯ 1. Alpha\n"
+            "    2. Beta\n"
+            "  ↑/↓ to navigate · enter to select · esc to cancel\n"
+        )
+        assert find_free_text_option(no_free_text) is None

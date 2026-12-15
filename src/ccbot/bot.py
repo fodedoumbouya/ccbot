@@ -70,6 +70,7 @@ from .handlers.callback_data import (
     CB_ASK_ESC,
     CB_ASK_LEFT,
     CB_ASK_MORE,
+    CB_ASK_OPTION,
     CB_ASK_REFRESH,
     CB_ASK_RIGHT,
     CB_ASK_SPACE,
@@ -113,6 +114,7 @@ from .handlers.history import send_history
 from .handlers.idle_stop import idle_stop_loop
 from .handlers.interactive_ui import (
     INTERACTIVE_TOOL_NAMES,
+    clear_awaiting_free_text,
     clear_interactive_mode,
     clear_interactive_msg,
     clear_pending_messages,
@@ -121,6 +123,8 @@ from .handlers.interactive_ui import (
     handle_interactive_ui,
     has_pending_messages,
     hold_pending_message,
+    is_awaiting_free_text,
+    set_awaiting_free_text,
     set_interactive_mode,
     toggle_interactive_expanded,
 )
@@ -147,14 +151,20 @@ from .handlers.message_sender import (
 from .handlers.response_builder import build_response_parts
 from .handlers.status_polling import status_poll_loop
 from .markdown_v2 import convert_markdown
+from .pending_tools import pending_tool_tracker
 from .screenshot import text_to_image
 from .session import session_manager
 from .session_monitor import NewMessage, SessionMonitor
 from .terminal_parser import (
     extract_bash_output,
+    extract_interactive_content,
+    find_free_text_option,
     is_claude_ready,
+    is_free_text_option_title,
     is_interactive_ui,
+    parse_numbered_options,
     plan_choice,
+    plan_option,
 )
 from .tmux_manager import tmux_manager
 from .transcribe import close_client as close_transcribe_client
@@ -478,6 +488,7 @@ async def topic_closed_handler(
             )
         session_manager.unbind_thread(user.id, thread_id)
         session_manager.remove_window_state(wid)
+        pending_tool_tracker.clear_window(wid)
         await session_manager.remove_session_map_entry(wid)
         # Clean up all memory state for this topic
         await clear_topic_state(user.id, thread_id, context.bot, context.user_data)
@@ -595,6 +606,7 @@ async def forward_command_handler(
             logger.info("Clearing session for window %s after /clear", display)
             session_manager.clear_window_session(wid)
             clear_final_text_for_window(wid)
+            pending_tool_tracker.clear_window(wid)
 
         # Interactive commands (e.g. /model) render a terminal-based UI
         # with no JSONL tool_use entry.  The status poller already detects
@@ -1226,7 +1238,31 @@ async def _deliver_or_hold(
             return True, True, "held"
     else:
         pane_text = await tmux_manager.capture_pane(window_id)
-        if pane_text and is_interactive_ui(pane_text):
+        ui = extract_interactive_content(pane_text) if pane_text else None
+        if ui is not None:
+            if ui.name == "AskUserQuestion" and not text.startswith("/"):
+                if is_awaiting_free_text(user_id, window_id, thread_id):
+                    clear_awaiting_free_text(user_id, thread_id)
+                    await clear_interactive_msg(user_id, bot, thread_id)
+                    ok, msg = await session_manager.send_to_window(window_id, text)
+                    return ok, False, msg
+                free_opt = find_free_text_option(pane_text or "")
+                if free_opt is not None:
+                    keys = plan_option(pane_text or "", free_opt)
+                    if keys is not None:
+                        for idx, key in enumerate(keys):
+                            await tmux_manager.send_keys(
+                                window_id, key, enter=False, literal=False
+                            )
+                            if idx < len(keys) - 1:
+                                await asyncio.sleep(0.1)
+                        await asyncio.sleep(0.2)
+                        await clear_interactive_msg(user_id, bot, thread_id)
+                        ok, msg = await session_manager.send_to_window(window_id, text)
+                        return ok, False, msg
+            else:
+                clear_awaiting_free_text(user_id, thread_id)
+
             logger.info(
                 "Detected interactive UI before sending text; holding message "
                 "(user=%d, window=%s, thread=%s)",
@@ -1244,6 +1280,8 @@ async def _deliver_or_hold(
                 show_ui=True,
             )
             return True, True, "held"
+
+        clear_awaiting_free_text(user_id, thread_id)
 
         if has_pending_messages(user_id, thread_id):
             if pane_text and is_claude_ready(pane_text):
@@ -1390,6 +1428,7 @@ async def _resume_or_unbind(
         if success and created_wid:
             if created_wid != wid:
                 clear_final_text_for_window(wid)
+                pending_tool_tracker.clear_window(wid)
                 session_manager.remove_window_state(wid)
                 await session_manager.remove_session_map_entry(wid)
             return created_wid
@@ -1412,6 +1451,7 @@ async def _resume_or_unbind(
     if thread_id is not None:
         session_manager.unbind_thread(user_id, thread_id)
     clear_final_text_for_window(wid)
+    pending_tool_tracker.clear_window(wid)
     session_manager.remove_window_state(wid)
     await safe_reply(
         message,
@@ -1984,6 +2024,48 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     elif data == "noop":
         await query.answer()
 
+    # Interactive UI: numbered option selection (AskUserQuestion)
+    elif data.startswith(CB_ASK_OPTION):
+        rest = data[len(CB_ASK_OPTION) :]
+        colon_idx = rest.find(":")
+        if colon_idx < 0:
+            await query.answer("Invalid data")
+            return
+        try:
+            opt_num = int(rest[:colon_idx])
+        except ValueError:
+            await query.answer("Invalid data")
+            return
+        window_id = rest[colon_idx + 1 :]
+        thread_id = _get_thread_id(update)
+        w = await tmux_manager.find_window_by_id(window_id)
+        if not w:
+            await query.answer("Window no longer exists", show_alert=True)
+            return
+        pane_text = await tmux_manager.capture_pane(w.window_id)
+        options = parse_numbered_options(pane_text or "")
+        selected_opt = next((opt for opt in options if opt.number == opt_num), None)
+        keys = plan_option(pane_text or "", opt_num)
+        if keys is None:
+            await query.answer("Could not read the prompt; use ⋯ More")
+            return
+        is_free_text = selected_opt is not None and is_free_text_option_title(
+            selected_opt.title
+        )
+        for idx, key in enumerate(keys):
+            await tmux_manager.send_keys(w.window_id, key, enter=False, literal=False)
+            if idx < len(keys) - 1:
+                await asyncio.sleep(0.1)
+        if is_free_text:
+            set_awaiting_free_text(user.id, window_id, thread_id)
+        await asyncio.sleep(0.5)
+        still_open = await handle_interactive_ui(
+            context.bot, user.id, window_id, thread_id
+        )
+        if not still_open:
+            await clear_interactive_msg(user.id, context.bot, thread_id)
+        await query.answer(f"Selected #{opt_num}")
+
     # Interactive UI: Approve / Deny quick buttons
     elif data.startswith((CB_ASK_APPROVE, CB_ASK_DENY)):
         is_approve = data.startswith(CB_ASK_APPROVE)
@@ -2353,7 +2435,7 @@ async def post_init(application: Application) -> None:
 
     # Start idle session reaper task
     if config.idle_timeout > 0:
-        _idle_stop_task = asyncio.create_task(idle_stop_loop())
+        _idle_stop_task = asyncio.create_task(idle_stop_loop(application.bot))
         logger.info("Idle stop task started (timeout=%ds)", config.idle_timeout)
     else:
         logger.info("Idle stop disabled (CCBOT_IDLE_TIMEOUT=0)")

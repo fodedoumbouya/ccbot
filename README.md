@@ -219,6 +219,7 @@ The monitor polls session JSONL files every 2 seconds and sends notifications fo
 - **Thinking content** — Shown as expandable blockquotes
 - **Tool use/result** — Summarized with stats (e.g. "Read 42 lines", "Found 5 matches")
 - **Local command output** — stdout from commands like `git status`, prefixed with `❯ command_name`
+- **Stuck-tool notices** — Plain-text alerts after 5 min and 30 min if a tool call hasn't returned, and if idle-stop eventually stops a stuck session (sent even with `CCBOT_QUIET_NOTICES=true`)
 
 Notifications are delivered to the topic bound to the session's window.
 

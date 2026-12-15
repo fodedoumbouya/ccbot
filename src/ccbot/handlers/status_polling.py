@@ -30,6 +30,7 @@ from telegram import Bot
 from telegram.error import BadRequest
 
 from ..config import config
+from ..pending_tools import pending_tool_tracker
 from ..session import session_manager
 from ..terminal_parser import is_claude_ready, is_interactive_ui, parse_status_line
 from ..tmux_manager import tmux_manager
@@ -49,6 +50,7 @@ from .message_queue import (
     get_message_queue,
     is_final_text_expired,
 )
+from .message_sender import NO_LINK_PREVIEW, report_thread_not_found
 
 logger = logging.getLogger(__name__)
 
@@ -227,6 +229,7 @@ async def _cleanup_deleted_topic(
         await tmux_manager.kill_window(w.window_id)
     session_manager.unbind_thread(user_id, thread_id)
     session_manager.remove_window_state(wid)
+    pending_tool_tracker.clear_window(wid)
     await session_manager.remove_session_map_entry(wid)
     await clear_topic_state(user_id, thread_id, bot)
     if session_id:
@@ -295,6 +298,46 @@ async def _probe_topics(bot: Bot) -> None:
         await _cleanup_deleted_topic(bot, user_id, thread_id, wid)
 
 
+async def check_stuck_tool_notices(
+    bot: Bot, now: float | None = None
+) -> list[tuple[str, str]]:
+    """Send 5-min / 30-min plain-text notices for windows stuck on a pending tool.
+
+    Always sends notices even when ``CCBOT_QUIET_NOTICES`` is enabled.
+    Returns a list of ``(window_id, notice_text)`` pairs that were sent.
+    """
+    sent: list[tuple[str, str]] = []
+    bindings = list(session_manager.iter_thread_bindings())
+    notices_by_wid: dict[str, str] = {}
+
+    for user_id, thread_id, wid in bindings:
+        ws = session_manager.window_states.get(wid)
+        if ws and ws.suspended:
+            continue
+        if wid not in notices_by_wid:
+            notice = pending_tool_tracker.collect_due_notice(wid, now=now)
+            if notice is None:
+                continue
+            notices_by_wid[wid] = notice
+        notice = notices_by_wid[wid]
+        chat_id = session_manager.resolve_chat_id(user_id, thread_id)
+        thread_kwargs: dict[str, int] = {}
+        if thread_id is not None:
+            thread_kwargs["message_thread_id"] = thread_id
+        try:
+            await bot.send_message(
+                chat_id=chat_id,
+                text=notice,
+                link_preview_options=NO_LINK_PREVIEW,
+                **thread_kwargs,  # type: ignore[arg-type]
+            )
+            sent.append((wid, notice))
+        except Exception as e:  # noqa: BLE001
+            report_thread_not_found(e, chat_id, thread_id, user_id=user_id)
+            logger.warning("Failed to send stuck-tool notice for window %s: %s", wid, e)
+    return sent
+
+
 async def status_poll_loop(bot: Bot) -> None:
     """Background task to poll terminal status for all thread-bound windows."""
     logger.info("Status polling started (interval: %ss)", STATUS_POLL_INTERVAL)
@@ -326,6 +369,7 @@ async def status_poll_loop(bot: Bot) -> None:
                         if ws and ws.session_id and ws.cwd:
                             # Window died externally, keep binding so next message auto-resumes
                             session_manager.suspend_window(wid)
+                            pending_tool_tracker.clear_window(wid)
                             await session_manager.remove_session_map_entry(wid)
                             await clear_topic_state(user_id, thread_id, bot)
                             logger.info(
@@ -339,6 +383,7 @@ async def status_poll_loop(bot: Bot) -> None:
                             continue
                         session_manager.unbind_thread(user_id, thread_id)
                         session_manager.remove_window_state(wid)
+                        pending_tool_tracker.clear_window(wid)
                         await clear_topic_state(user_id, thread_id, bot)
                         logger.info(
                             "Cleaned up stale binding: user=%d thread=%d window_id=%s",
@@ -366,6 +411,8 @@ async def status_poll_loop(bot: Bot) -> None:
                         f"Status update error for user {user_id} "
                         f"thread {thread_id}: {e}"
                     )
+
+            await check_stuck_tool_notices(bot)
         except Exception as e:
             logger.error(f"Status poll loop error: {e}")
 

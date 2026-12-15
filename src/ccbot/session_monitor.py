@@ -22,6 +22,7 @@ import aiofiles
 
 from .config import config
 from .monitor_state import MonitorState, TrackedSession
+from .pending_tools import pending_tool_tracker
 from .tmux_manager import tmux_manager
 from .transcript_parser import TranscriptParser
 from .utils import read_cwd_from_jsonl
@@ -279,6 +280,30 @@ class SessionMonitor:
             logger.error("Error reading session file %s: %s", file_path, e)
         return new_entries
 
+    def _windows_for_session(self, session_id: str) -> list[str]:
+        """Return active window IDs currently associated with *session_id*."""
+        from .session import session_manager
+
+        wids = [
+            wid
+            for wid, ws in session_manager.window_states.items()
+            if ws.session_id == session_id and not ws.suspended
+        ]
+        if not wids:
+            wids = [
+                wid for wid, sid in self._last_session_map.items() if sid == session_id
+            ]
+        return wids
+
+    def _update_pending_tool_tracker(
+        self, session_id: str, new_entries: list[dict[str, Any]]
+    ) -> None:
+        """Feed raw JSONL entries to the per-window pending-tool tracker."""
+        if not new_entries:
+            return
+        for wid in self._windows_for_session(session_id):
+            pending_tool_tracker.process_entries(wid, new_entries)
+
     async def check_for_updates(self, active_session_ids: set[str]) -> list[NewMessage]:
         """Check all sessions for new assistant messages.
 
@@ -345,6 +370,9 @@ class SessionMonitor:
                     logger.debug(
                         f"Read {len(new_entries)} new entries for "
                         f"session {session_info.session_id}"
+                    )
+                    self._update_pending_tool_tracker(
+                        session_info.session_id, new_entries
                     )
 
                 # Parse new entries using the shared logic, carrying over pending tools
@@ -463,6 +491,7 @@ class SessionMonitor:
                     old_session_id,
                     new_session_id,
                 )
+                pending_tool_tracker.clear_window(window_id)
                 if old_session_id not in keep:
                     sessions_to_remove.add(old_session_id)
 
@@ -472,6 +501,7 @@ class SessionMonitor:
         deleted_windows = old_windows - current_windows
 
         for window_id in deleted_windows:
+            pending_tool_tracker.clear_window(window_id)
             old_session_id = self._last_session_map[window_id]
             if old_session_id in keep:
                 logger.debug(
