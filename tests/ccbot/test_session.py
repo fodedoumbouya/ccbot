@@ -1,6 +1,7 @@
 """Tests for SessionManager pure dict operations."""
 
 import json
+import logging
 
 import pytest
 
@@ -292,6 +293,180 @@ class TestResolveStaleIds:
 
         assert mgr.get_window_for_thread(100, 7) == "@3"
         assert mgr.window_states["@3"].session_id == "sid-keep"
+
+    @pytest.mark.asyncio
+    async def test_suspended_windows_never_remapped_to_same_name_live_window(
+        self, mgr: SessionManager, monkeypatch, tmp_path
+    ) -> None:
+        """Production regression: suspended windows sharing a display name with
+        a live window must stay on their old IDs and never collide onto the live ID.
+        """
+        u = 100
+        ws_live = mgr.get_window_state("@78")
+        ws_live.session_id = "session-A"
+        ws_live.cwd = "/gym"
+        ws_live.window_name = "topics-2"
+        ws_live.suspended = False
+
+        ws_susp1 = mgr.get_window_state("@77")
+        ws_susp1.session_id = "session-B"
+        ws_susp1.cwd = "/fe-social"
+        ws_susp1.window_name = "topics-2"
+        ws_susp1.suspended = True
+
+        ws_susp2 = mgr.get_window_state("@49")
+        ws_susp2.session_id = "session-C"
+        ws_susp2.cwd = "/topics"
+        ws_susp2.window_name = "topics-2"
+        ws_susp2.suspended = True
+
+        mgr.bind_thread(u, 286, "@78", window_name="topics-2")
+        mgr.bind_thread(u, 119, "@77", window_name="topics-2")
+        mgr.bind_thread(u, 201, "@49", window_name="topics-2")
+        mgr.user_window_offsets = {u: {"@78": 100, "@77": 200, "@49": 300}}
+
+        self._setup(mgr, monkeypatch, tmp_path, [TmuxWindow("@78", "topics-2", "/gym")])
+        await mgr.resolve_stale_ids()
+
+        # Thread bindings remain distinct and unchanged
+        assert mgr.get_window_for_thread(u, 286) == "@78"
+        assert mgr.get_window_for_thread(u, 119) == "@77"
+        assert mgr.get_window_for_thread(u, 201) == "@49"
+
+        # All three window_states preserved with their own session_id/cwd/suspended
+        assert set(mgr.window_states.keys()) == {"@78", "@77", "@49"}
+        assert mgr.window_states["@78"].session_id == "session-A"
+        assert mgr.window_states["@78"].cwd == "/gym"
+        assert mgr.window_states["@78"].suspended is False
+        assert mgr.window_states["@77"].session_id == "session-B"
+        assert mgr.window_states["@77"].cwd == "/fe-social"
+        assert mgr.window_states["@77"].suspended is True
+        assert mgr.window_states["@49"].session_id == "session-C"
+        assert mgr.window_states["@49"].cwd == "/topics"
+        assert mgr.window_states["@49"].suspended is True
+
+        # Offsets and display names preserved without remap
+        assert mgr.user_window_offsets[u] == {"@78": 100, "@77": 200, "@49": 300}
+        assert mgr.window_display_names["@78"] == "topics-2"
+        assert mgr.window_display_names["@77"] == "topics-2"
+        assert mgr.window_display_names["@49"] == "topics-2"
+
+    @pytest.mark.asyncio
+    async def test_ambiguous_non_suspended_stale_ids_none_remapped(
+        self, mgr: SessionManager, monkeypatch, tmp_path
+    ) -> None:
+        """Two non-suspended stale IDs matching one live window name: neither is
+        remapped; entries with session_id+cwd are suspended, others are dropped.
+        """
+        u = 100
+        ws1 = mgr.get_window_state("@5")
+        ws1.session_id = "sid-1"
+        ws1.cwd = "/proj-a"
+        ws1.window_name = "proj"
+
+        ws2 = mgr.get_window_state("@6")
+        ws2.session_id = "sid-2"
+        ws2.cwd = "/proj-b"
+        ws2.window_name = "proj"
+
+        ws3 = mgr.get_window_state("@7")
+        ws3.session_id = ""  # missing session_id -> should be dropped
+        ws3.cwd = "/proj-c"
+        ws3.window_name = "proj"
+
+        mgr.bind_thread(u, 1, "@5", window_name="proj")
+        mgr.bind_thread(u, 2, "@6", window_name="proj")
+        mgr.bind_thread(u, 3, "@7", window_name="proj")
+        mgr.user_window_offsets = {u: {"@5": 10, "@6": 20, "@7": 30}}
+
+        self._setup(mgr, monkeypatch, tmp_path, [TmuxWindow("@10", "proj", "/proj-a")])
+        await mgr.resolve_stale_ids()
+
+        # None remapped to @10
+        assert "@10" not in mgr.window_states
+        # @5 and @6 kept as suspended under their old IDs
+        assert mgr.window_states["@5"].suspended is True
+        assert mgr.window_states["@5"].session_id == "sid-1"
+        assert mgr.window_states["@6"].suspended is True
+        assert mgr.window_states["@6"].session_id == "sid-2"
+        assert mgr.get_window_for_thread(u, 1) == "@5"
+        assert mgr.get_window_for_thread(u, 2) == "@6"
+        # @7 lacked session_id -> dropped
+        assert "@7" not in mgr.window_states
+        assert mgr.get_window_for_thread(u, 3) is None
+        assert mgr.user_window_offsets[u] == {"@5": 10, "@6": 20}
+
+    @pytest.mark.asyncio
+    async def test_non_suspended_stale_id_never_overwrites_occupied_live_window(
+        self, mgr: SessionManager, monkeypatch, tmp_path
+    ) -> None:
+        """A non-suspended stale ID matching an already-occupied live window is
+        not remapped and never overwrites the live window's state.
+        """
+        u = 100
+        ws_live = mgr.get_window_state("@78")
+        ws_live.session_id = "session-A"
+        ws_live.cwd = "/gym"
+        ws_live.window_name = "topics-2"
+
+        ws_stale = mgr.get_window_state("@77")
+        ws_stale.session_id = "session-B"
+        ws_stale.cwd = "/fe-social"
+        ws_stale.window_name = "topics-2"
+
+        mgr.bind_thread(u, 286, "@78", window_name="topics-2")
+        mgr.bind_thread(u, 119, "@77", window_name="topics-2")
+
+        self._setup(mgr, monkeypatch, tmp_path, [TmuxWindow("@78", "topics-2", "/gym")])
+        await mgr.resolve_stale_ids()
+
+        assert mgr.window_states["@78"].session_id == "session-A"
+        assert mgr.window_states["@77"].session_id == "session-B"
+        assert mgr.window_states["@77"].suspended is True
+        assert mgr.get_window_for_thread(u, 286) == "@78"
+        assert mgr.get_window_for_thread(u, 119) == "@77"
+
+    @pytest.mark.asyncio
+    async def test_uniqueness_enforcement_keeps_unchanged_binding(
+        self, mgr: SessionManager, monkeypatch, tmp_path, caplog
+    ) -> None:
+        """If two threads of the same user end up bound to the same live window,
+        keep the unchanged binding, unbind the remapped one, and log a WARNING.
+        """
+        u = 100
+        # @78 is live and bound to thread 286, with no window_state entry;
+        # @77 is stale with the same display name and bound to thread 119.
+        mgr.bind_thread(u, 286, "@78", window_name="topics-2")
+        mgr.bind_thread(u, 119, "@77", window_name="topics-2")
+
+        self._setup(mgr, monkeypatch, tmp_path, [TmuxWindow("@78", "topics-2", "/gym")])
+        with caplog.at_level(logging.WARNING, logger="ccbot.session"):
+            await mgr.resolve_stale_ids()
+
+        assert mgr.get_window_for_thread(u, 286) == "@78"
+        assert mgr.get_window_for_thread(u, 119) is None
+        assert any(
+            rec.levelno == logging.WARNING and "119" in rec.getMessage()
+            for rec in caplog.records
+        )
+
+    @pytest.mark.asyncio
+    async def test_uniqueness_enforcement_deduplicates_preexisting_duplicates(
+        self, mgr: SessionManager, monkeypatch, tmp_path, caplog
+    ) -> None:
+        """Pre-existing duplicate bindings to the same live window are deduplicated
+        with a WARNING.
+        """
+        u = 100
+        mgr.thread_bindings[u] = {286: "@78", 119: "@78"}
+
+        self._setup(mgr, monkeypatch, tmp_path, [TmuxWindow("@78", "topics-2", "/gym")])
+        with caplog.at_level(logging.WARNING, logger="ccbot.session"):
+            await mgr.resolve_stale_ids()
+
+        assert list(mgr.thread_bindings[u].values()) == ["@78"]
+        assert len(mgr.thread_bindings[u]) == 1
+        assert any(rec.levelno == logging.WARNING for rec in caplog.records)
 
 
 class TestLoadSessionMapMigration:
