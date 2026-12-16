@@ -12,6 +12,8 @@ Core responsibilities:
     Unbound topics trigger the directory browser to create a new session.
   - Photo handling: photos sent by user are downloaded and forwarded
     to Claude Code as file paths (photo_handler).
+  - Video handling: videos (video, video note, GIF, video file) are saved to
+    ~/.ccbot/videos and forwarded as file paths (video_handler), max 20 MB.
   - Voice handling: voice messages are transcribed via OpenAI API and
     forwarded as text (voice_handler).
   - Automatic cleanup: closing a topic kills the associated window
@@ -50,7 +52,7 @@ from telegram import (
     Update,
 )
 from telegram.constants import ChatAction
-from telegram.error import TelegramError
+from telegram.error import BadRequest, TelegramError
 from telegram.ext import (
     AIORateLimiter,
     Application,
@@ -629,13 +631,15 @@ async def unsupported_content_handler(
     logger.debug("Unsupported content from user %d", user.id)
     await safe_reply(
         update.message,
-        "⚠ Only text, photo, and voice messages are supported. Stickers, video, and other media cannot be forwarded to Claude Code.",
+        "⚠ Only text, photo, video, and voice messages are supported. Stickers and other media cannot be forwarded to Claude Code.",
     )
 
 
 # --- Image directory for incoming photos ---
 _IMAGES_DIR = ccbot_dir() / "images"
 _IMAGES_DIR.mkdir(parents=True, exist_ok=True)
+_VIDEOS_DIR = ccbot_dir() / "videos"
+_VIDEOS_DIR.mkdir(parents=True, exist_ok=True)
 
 
 async def photo_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -718,6 +722,139 @@ async def photo_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
     # Confirm to user
     await safe_reply(update.message, "📷 Image sent to Claude Code.")
+
+
+_MAX_VIDEO_BYTES = 20 * 1024 * 1024
+_VIDEO_MIME_EXTS = {
+    "video/mp4": ".mp4",
+    "video/quicktime": ".mov",
+    "video/webm": ".webm",
+}
+
+
+async def video_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle videos sent by the user: download and forward path to Claude Code."""
+    user = update.effective_user
+    if not user or not is_user_allowed(user.id):
+        if update.message:
+            await safe_reply(update.message, "You are not authorized to use this bot.")
+        return
+
+    if not update.message:
+        return
+
+    media = (
+        update.message.video
+        or update.message.video_note
+        or update.message.animation
+        or (
+            update.message.document
+            if update.message.document
+            and (update.message.document.mime_type or "").startswith("video/")
+            else None
+        )
+    )
+    if media is None:
+        return
+
+    chat = update.message.chat
+    thread_id = _get_thread_id(update)
+    if chat.type in ("group", "supergroup") and thread_id is not None:
+        session_manager.set_group_chat_id(user.id, thread_id, chat.id)
+
+    # Must be in a named topic
+    if thread_id is None:
+        await safe_reply(
+            update.message,
+            "❌ Please use a named topic. Create a new topic to start a session.",
+        )
+        return
+
+    wid = session_manager.get_window_for_thread(user.id, thread_id)
+    if wid is None:
+        await safe_reply(
+            update.message,
+            "❌ No session bound to this topic. Send a text message first to create one.",
+        )
+        return
+
+    if media.file_size is not None and media.file_size > _MAX_VIDEO_BYTES:
+        size_mb = f"{media.file_size / (1024 * 1024):.1f}"
+        await safe_reply(
+            update.message,
+            f"⚠ Video too big ({size_mb} MB). Telegram bots can only download up to 20 MB. Send a shorter or compressed video, or a link.",
+        )
+        return
+
+    await ack_message(update.message)
+
+    resumed_wid, was_resumed = await _ensure_window_or_resume(
+        update.message, user.id, thread_id, wid
+    )
+    if not resumed_wid:
+        return
+    wid = resumed_wid
+
+    try:
+        tg_file = await media.get_file()
+    except BadRequest as exc:
+        if "too big" in str(exc).lower():
+            size_str = (
+                f"{media.file_size / (1024 * 1024):.1f}"
+                if media.file_size is not None
+                else "?"
+            )
+            await safe_reply(
+                update.message,
+                f"⚠ Video too big ({size_str} MB). Telegram bots can only download up to 20 MB. Send a shorter or compressed video, or a link.",
+            )
+            return
+        raise
+
+    file_name: str | None = getattr(media, "file_name", None)
+    ext = Path(file_name).suffix if file_name else ""
+    if not ext:
+        mime_type: str | None = getattr(media, "mime_type", None)
+        ext = _VIDEO_MIME_EXTS.get(mime_type or "", ".mp4")
+
+    filename = f"{int(time.time())}_{media.file_unique_id}{ext}"
+    file_path = _VIDEOS_DIR / filename
+    await tg_file.download_to_drive(file_path)
+
+    duration = getattr(media, "duration", None)
+    details = f"video attached: {file_path}"
+    if duration is not None:
+        details += f", {duration} s"
+
+    caption = update.message.caption or ""
+    if caption:
+        text_to_send = f"{caption}\n\n({details})"
+    else:
+        text_to_send = f"({details})"
+
+    try:
+        await update.message.chat.send_action(ChatAction.TYPING)
+    except Exception as e:
+        logger.warning("send_action(TYPING) failed, continuing to injection: %s", e)
+    clear_status_msg_info(user.id, thread_id)
+
+    success, was_held, message = await _deliver_or_hold(
+        context.bot,
+        user.id,
+        thread_id,
+        wid,
+        text_to_send,
+        wait_for_ready=was_resumed,
+        reply_message=update.message,
+    )
+    if was_held:
+        return
+    if not success:
+        await safe_reply(update.message, f"❌ {message}")
+        return
+
+    # Confirm to user
+    await safe_reply(update.message, "🎬 Video sent to Claude Code.")
 
 
 async def voice_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2512,6 +2649,16 @@ def create_bot() -> Application:
     )
     # Photos: download and forward file path to Claude Code
     application.add_handler(MessageHandler(filters.PHOTO, photo_handler))
+    # Videos: download and forward file path to Claude Code
+    application.add_handler(
+        MessageHandler(
+            filters.VIDEO
+            | filters.VIDEO_NOTE
+            | filters.ANIMATION
+            | filters.Document.VIDEO,
+            video_handler,
+        )
+    )
     # Voice: transcribe via OpenAI and forward text to Claude Code
     application.add_handler(MessageHandler(filters.VOICE, voice_handler))
     # Catch-all: non-text content (stickers, video, etc.)
