@@ -8,6 +8,10 @@ This module must NOT import config.py (which requires TELEGRAM_BOT_TOKEN),
 since hooks run inside tmux panes where bot env vars are not set.
 Config directory resolution uses utils.ccbot_dir() (shared with config.py).
 
+Nested sessions (a Claude started by the window's own Claude, for example
+`claude -p` from its Bash tool) inherit TMUX_PANE and are ignored, so they never
+replace the window's session.
+
 Key functions: hook_main() (CLI entry), _install_hook().
 """
 
@@ -54,6 +58,53 @@ def _find_ccbot_path() -> str:
 
     # Last resort: assume it will be in PATH
     return "ccbot"
+
+
+def _read_processes() -> dict[int, tuple[int, str]]:
+    """Return pid -> (ppid, command basename), or {} if ps is unavailable."""
+    try:
+        result = subprocess.run(
+            ["ps", "-axo", "pid=,ppid=,comm="],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as e:
+        logger.warning("Failed to list processes: %s", e)
+        return {}
+    processes: dict[int, tuple[int, str]] = {}
+    for line in result.stdout.splitlines():
+        parts = line.split(None, 2)
+        if len(parts) == 3 and parts[0].isdigit() and parts[1].isdigit():
+            name = os.path.basename(parts[2].strip())
+            processes[int(parts[0])] = (int(parts[1]), name)
+    return processes
+
+
+def _is_nested_session(
+    processes: dict[int, tuple[int, str]], start_pid: int, pane_pid: int
+) -> bool:
+    """Tell whether the hook belongs to a Claude started by another Claude.
+
+    Walks from the hook up to the pane's root process. Two claude processes on
+    the way mean a nested run. Never reaching the pane means a detached one.
+    Unknown pids return False, so a session is still tracked if ps fails.
+    """
+    if start_pid not in processes or pane_pid not in processes:
+        return False
+    claude_count = 0
+    seen: set[int] = set()
+    pid = start_pid
+    while pid in processes and pid not in seen:
+        seen.add(pid)
+        ppid, name = processes[pid]
+        if name == "claude":
+            claude_count += 1
+        if pid == pane_pid:
+            return claude_count >= 2
+        pid = ppid
+    return True
 
 
 def _is_hook_installed(settings: dict) -> bool:
@@ -200,22 +251,29 @@ def hook_main() -> None:
             "-t",
             pane_id,
             "-p",
-            "#{session_name}:#{window_id}:#{window_name}",
+            "#{session_name}:#{window_id}:#{pane_pid}:#{window_name}",
         ],
         capture_output=True,
         text=True,
     )
     raw_output = result.stdout.strip()
-    # Expected format: "session_name:@id:window_name"
-    parts = raw_output.split(":", 2)
-    if len(parts) < 3:
+    # Expected format: "session_name:@id:pane_pid:window_name"
+    parts = raw_output.split(":", 3)
+    if len(parts) < 4:
         logger.warning(
-            "Failed to parse session:window_id:window_name from tmux (pane=%s, output=%s)",
+            "Failed to parse session:window_id:pane_pid:window_name from tmux (pane=%s, output=%s)",
             pane_id,
             raw_output,
         )
         return
-    tmux_session_name, window_id, window_name = parts
+    tmux_session_name, window_id, pane_pid, window_name = parts
+
+    if pane_pid.isdigit() and _is_nested_session(
+        _read_processes(), os.getpid(), int(pane_pid)
+    ):
+        logger.info("Ignoring nested session %s in window %s", session_id, window_id)
+        return
+
     # Key uses window_id for uniqueness
     session_window_key = f"{tmux_session_name}:{window_id}"
 
