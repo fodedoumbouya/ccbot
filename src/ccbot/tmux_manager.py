@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+from collections.abc import Collection
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -408,6 +409,7 @@ class TmuxManager:
         window_name: str | None = None,
         start_claude: bool = True,
         resume_session_id: str | None = None,
+        reserved_ids: Collection[str] = (),
     ) -> tuple[bool, str, str, str]:
         """Create a new tmux window and optionally start Claude Code.
 
@@ -416,6 +418,9 @@ class TmuxManager:
             window_name: Optional window name (defaults to directory name)
             start_claude: Whether to start claude command
             resume_session_id: If set, append --resume <id> to claude command
+            reserved_ids: Window IDs still held by topics. A restarted tmux
+                server counts from @0 again, so it can hand out the ID of a
+                suspended window; such a window is discarded and recreated.
 
         Returns:
             Tuple of (success, message, window_name, window_id)
@@ -448,13 +453,20 @@ class TmuxManager:
         def _create_and_start() -> tuple[bool, str, str, str]:
             session = self.get_or_create_session()
             try:
-                # Create new window
-                window = session.new_window(
-                    window_name=final_window_name,
-                    start_directory=str(path),
-                )
-
-                wid = window.window_id or ""
+                # Create new window; tmux never reuses an ID while it runs, so
+                # each discarded window moves the counter past a reserved ID.
+                for _ in range(len(reserved_ids) + 1):
+                    window = session.new_window(
+                        window_name=final_window_name,
+                        start_directory=str(path),
+                    )
+                    wid = window.window_id or ""
+                    if wid not in reserved_ids:
+                        break
+                    logger.info("Window id %s belongs to a topic; recreating", wid)
+                    window.kill()
+                else:
+                    return False, "No free tmux window id", "", ""
 
                 # Prevent Claude Code from overriding window name
                 window.set_window_option("allow-rename", "off")

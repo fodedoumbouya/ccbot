@@ -366,7 +366,10 @@ class TestAutoResume:
         mock_reply.assert_any_call(update.message, "▶️ Resuming session…")
         # Created window with resume_session_id in same cwd
         mock_tmux.create_window.assert_called_once_with(
-            "/proj", window_name="proj", resume_session_id=sid
+            "/proj",
+            window_name="proj",
+            resume_session_id=sid,
+            reserved_ids={"@3"},
         )
         # Rebound to new window ID, old state removed, suspended cleared
         assert sm.get_window_for_thread(1, 42) == "@9"
@@ -772,7 +775,10 @@ class TestDefaultWorkDir:
             await text_handler(update, context)
 
         mock_tmux.create_window.assert_called_once_with(
-            "/workspace/default", window_name=None, resume_session_id=None
+            "/workspace/default",
+            window_name=None,
+            resume_session_id=None,
+            reserved_ids=set(),
         )
         assert sm.get_window_for_thread(1, 42) == "@15"
         mock_send.assert_called_once_with("@15", "start working on this")

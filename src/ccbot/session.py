@@ -848,6 +848,15 @@ class SessionManager:
         if removed:
             self._save_state()
 
+    def get_reserved_window_ids(self) -> set[str]:
+        """Return window IDs that a new window must not take.
+
+        Covers every bound topic and every known window, suspended or not.
+        """
+        return set(self.window_states) | {
+            wid for _, _, wid in self.iter_thread_bindings()
+        }
+
     def get_suspended_session_ids(self) -> set[str]:
         """Return session IDs of all currently suspended windows."""
         return {
