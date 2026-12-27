@@ -27,6 +27,7 @@ import json
 import logging
 import re
 import shutil
+import subprocess
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -900,6 +901,28 @@ class SessionManager:
             return matches[0]
         return None
 
+    @staticmethod
+    def _forget_in_deja(session_id: str) -> None:
+        """Remove a deleted session from the deja-vu index, if deja is installed.
+
+        deja keeps its own copy of indexed transcripts, so deleting the file
+        alone leaves the conversation searchable. Runs detached: the bot must
+        not wait for (or fail on) the index.
+        """
+        deja = shutil.which("deja")
+        if deja is None:
+            return
+        try:
+            subprocess.Popen(
+                [deja, "forget", "--session", session_id],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except OSError as e:
+            logger.warning("Could not run deja forget for %s: %s", session_id, e)
+
     def delete_session_transcript(self, session_id: str, cwd: str) -> bool:
         """Delete a session's transcript JSONL file and sibling subagent dir.
 
@@ -1012,6 +1035,8 @@ class SessionManager:
 
         if deleted_any:
             logger.info("Deleted transcript for session %s", session_id)
+        if deleted_any:
+            self._forget_in_deja(session_id)
         return deleted_any
 
     def get_session_file_mtime(self, window_id: str) -> float:
