@@ -100,6 +100,28 @@ class TestCreateWindow:
         )
 
     @pytest.mark.asyncio
+    async def test_never_takes_the_id_of_a_topic_window(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        session, taken, taken_pane = _make_mock_session(window_id="@1")
+        _s, free, free_pane = _make_mock_session(window_id="@2")
+        session.new_window.side_effect = [taken, free]
+        mgr = TmuxManager(session_name="test")
+        monkeypatch.setattr(mgr, "get_or_create_session", lambda: session)
+        monkeypatch.setattr(mgr, "find_window_by_name", AsyncMock(return_value=None))
+
+        ok, _msg, _wname, wid = await mgr.create_window(
+            str(tmp_path), reserved_ids={"@1", "@36"}
+        )
+
+        assert ok is True
+        assert wid == "@2"
+        taken.kill.assert_called_once()
+        taken_pane.send_keys.assert_not_called()
+        free.kill.assert_not_called()
+        free_pane.send_keys.assert_called_once()
+
+    @pytest.mark.asyncio
     async def test_rejects_non_uuid_resume_id(self, tmp_path, monkeypatch) -> None:
         session, _window, pane = _make_mock_session()
         mgr = TmuxManager(session_name="test")
@@ -206,3 +228,13 @@ class TestShellPaneGuard:
         assert ok is False
         assert msg == "Claude is not running in this window"
         pane.send_keys.assert_not_called()
+
+
+class TestReservedWindowIds:
+    def test_covers_bound_and_suspended_windows(self, monkeypatch) -> None:
+        mgr = SessionManager()
+        monkeypatch.setattr(mgr, "_save_state", lambda: None)
+        mgr.thread_bindings = {1: {100: "@36"}}
+        mgr.window_states = {"@79": session_mod.WindowState(suspended=True)}
+
+        assert mgr.get_reserved_window_ids() == {"@36", "@79"}

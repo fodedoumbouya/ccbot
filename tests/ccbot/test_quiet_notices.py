@@ -141,7 +141,10 @@ class TestQuietDefaultDir:
             await text_handler(update, context)
 
         mock_tmux.create_window.assert_called_once_with(
-            "/workspace/default", window_name=None, resume_session_id=None
+            "/workspace/default",
+            window_name=None,
+            resume_session_id=None,
+            reserved_ids=set(),
         )
         assert sm.get_window_for_thread(1, 42) == "@15"
         mock_send.assert_called_once_with("@15", "hello silently")

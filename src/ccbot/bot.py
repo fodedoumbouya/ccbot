@@ -1456,6 +1456,7 @@ async def _create_and_bind_session(
         work_dir,
         window_name=window_name,
         resume_session_id=resume_session_id,
+        reserved_ids=session_manager.get_reserved_window_ids(),
     )
     if not success:
         return False, message, "", ""
