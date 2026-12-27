@@ -31,6 +31,8 @@ def isolated_sm(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SessionManag
     )
     monkeypatch.setattr(session_mod.config, "claude_projects_path", projects_dir)
     monkeypatch.setattr(session_mod.config, "delete_transcripts", True)
+    # Never touch a real deja index from the tests
+    monkeypatch.setattr(session_mod.shutil, "which", lambda _name: None)
     return SessionManager()
 
 
@@ -51,6 +53,46 @@ def _create_transcript(
         sibling.mkdir(exist_ok=True)
         (sibling / "agent-1.jsonl").write_text('{"type": "assistant"}\n')
     return jsonl, sibling
+
+
+class TestForgetInDeja:
+    def test_forgets_deleted_session(
+        self, isolated_sm: SessionManager, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _create_transcript(
+            session_mod.config.claude_projects_path, "/work/app", VALID_UUID
+        )
+        monkeypatch.setattr(session_mod.shutil, "which", lambda _name: "/bin/deja")
+        with patch.object(session_mod.subprocess, "Popen") as popen:
+            assert isolated_sm.delete_session_transcript(VALID_UUID, "/work/app")
+        assert popen.call_args.args[0] == [
+            "/bin/deja",
+            "forget",
+            "--session",
+            VALID_UUID,
+        ]
+
+    def test_not_called_when_nothing_deleted_or_deja_missing(
+        self, isolated_sm: SessionManager, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        with patch.object(session_mod.subprocess, "Popen") as popen:
+            _create_transcript(
+                session_mod.config.claude_projects_path, "/work/app", OTHER_UUID
+            )
+            assert isolated_sm.delete_session_transcript(OTHER_UUID, "/work/app")
+            monkeypatch.setattr(session_mod.shutil, "which", lambda _name: "/bin/deja")
+            assert not isolated_sm.delete_session_transcript(VALID_UUID, "/work/app")
+        popen.assert_not_called()
+
+    def test_start_failure_does_not_raise(
+        self, isolated_sm: SessionManager, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _create_transcript(
+            session_mod.config.claude_projects_path, "/work/app", VALID_UUID
+        )
+        monkeypatch.setattr(session_mod.shutil, "which", lambda _name: "/bin/deja")
+        with patch.object(session_mod.subprocess, "Popen", side_effect=OSError("x")):
+            assert isolated_sm.delete_session_transcript(VALID_UUID, "/work/app")
 
 
 class TestDeleteSessionTranscript:
